@@ -1,5 +1,5 @@
 # ==============================================================================
-# 视觉避障模块参数配置（visual_obstacle_avoidance）
+# 视觉避障模块参数配置（nav2_visual_obstacle）
 #
 # 说明：
 #   - 坐标系基准：target_frame = base_footprint（地面 z = 0.0 m，x 向前，y 向左，z 向上）

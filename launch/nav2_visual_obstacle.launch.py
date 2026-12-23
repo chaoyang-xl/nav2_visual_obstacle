@@ -8,7 +8,7 @@ from launch_ros.actions import Node
 
 
 def generate_launch_description():
-    pkg_share = get_package_share_directory('visual_obstacle_avoidance')
+    pkg_share = get_package_share_directory('nav2_visual_obstacle')
     default_params = os.path.join(pkg_share, 'config', 'visual_obstacle_params.yaml')
 
     use_sim_time_arg = DeclareLaunchArgument(
@@ -23,7 +23,7 @@ def generate_launch_description():
     )
 
     depth_obstacle_node = Node(
-        package='visual_obstacle_avoidance',
+        package='nav2_visual_obstacle',
         executable='depth_obstacle_node',
         name='depth_obstacle_node',
         output='screen',

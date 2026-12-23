@@ -1,4 +1,4 @@
-# visual_obstacle_avoidance
+# nav2_visual_obstacle
 
 面向单线激光雷达移动机器人的 **ROS 2 深度视觉避障功能包**（C++17，同时兼容 **ROS 2 Humble** 与 **ROS 2 Jazzy**）。
 
@@ -16,7 +16,7 @@
 ## 目录结构
 
 ```text
-visual_obstacle_avoidance/
+nav2_visual_obstacle/
 ├── CMakeLists.txt
 ├── LICENSE
 ├── README.md
@@ -26,7 +26,7 @@ visual_obstacle_avoidance/
 ├── imgs/
 │   └── Nav2_Distance.png                # 视觉与 Nav2 距离区间对照图
 ├── launch/
-│   └── visual_obstacle_avoidance.launch.py
+│   └── nav2_visual_obstacle.launch.py
 └── src/
     └── depth_obstacle_node.cpp          # 核心处理节点（C++17）
 ```
@@ -81,7 +81,7 @@ base_footprint -> ... -> laser_link -> camera_link -> camera_color_optical_frame
 
 ```bash
 source /opt/ros/$ROS_DISTRO/setup.bash
-colcon build --symlink-install --packages-select visual_obstacle_avoidance
+colcon build --symlink-install --packages-select nav2_visual_obstacle
 source install/setup.bash
 ```
 
@@ -89,13 +89,13 @@ source install/setup.bash
 
 ```bash
 # 实车运行（使用系统时钟）
-ros2 launch visual_obstacle_avoidance visual_obstacle_avoidance.launch.py
+ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py
 
 # Gazebo 仿真运行
-ros2 launch visual_obstacle_avoidance visual_obstacle_avoidance.launch.py use_sim_time:=true
+ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py use_sim_time:=true
 
 # 指定自定义参数文件
-ros2 launch visual_obstacle_avoidance visual_obstacle_avoidance.launch.py \
+ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
   params_file:=/path/to/your_params.yaml
 ```
 

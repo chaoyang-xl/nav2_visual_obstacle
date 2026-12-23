@@ -40,7 +40,7 @@
 #include "visualization_msgs/msg/marker.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 
-namespace visual_obstacle_avoidance
+namespace nav2_visual_obstacle
 {
 // 手搓点云哈希函数
 // 2D 地面网格柱键（按水平坐标 ix, iy 归类，用于整柱密度去噪）
@@ -1107,12 +1107,12 @@ private:
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
 };
 
-}  // namespace visual_obstacle_avoidance
+}  // namespace nav2_visual_obstacle
 
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<visual_obstacle_avoidance::DepthObstacleNode>());
+  rclcpp::spin(std::make_shared<nav2_visual_obstacle::DepthObstacleNode>());
   rclcpp::shutdown();
   return 0;
 }
