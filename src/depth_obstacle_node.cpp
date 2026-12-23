@@ -1,0 +1,1118 @@
+// Copyright 2026 MoveBot Visual Obstacle Avoidance
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+
+
+// ============================================================================
+// MoveBot 视觉避障核心节点（depth_obstacle_node）
+// 功能：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
+//      进行高度/距离/横向过滤、2D 柱体素去噪与近距盲区防误擦保护，
+//      输出虚拟 2D 激光（/visual_obstacle/scan）、3D 点云（/visual_obstacle/points）
+//      以及 RViz 检测区域可视化标记（/visual_obstacle/markers）。
+// ============================================================================
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "geometry_msgs/msg/transform_stamped.hpp"
+#include "rcl_interfaces/msg/set_parameters_result.hpp"
+#include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/camera_info.hpp"
+#include "sensor_msgs/msg/image.hpp"
+#include "sensor_msgs/msg/laser_scan.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
+#include "sensor_msgs/msg/point_field.hpp"
+#include "tf2/LinearMath/Matrix3x3.h"
+#include "tf2/LinearMath/Quaternion.h"
+#include "tf2/LinearMath/Vector3.h"
+#include "tf2_ros/buffer.h"
+#include "tf2_ros/static_transform_broadcaster.h"
+#include "tf2_ros/transform_listener.h"
+#include "visualization_msgs/msg/marker.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
+
+namespace visual_obstacle_avoidance
+{
+// 手搓点云哈希函数
+// 2D 地面网格柱键（按水平坐标 ix, iy 归类，用于整柱密度去噪）
+struct ColKey
+{
+  int32_t ix;
+  int32_t iy;
+
+  bool operator==(const ColKey & other) const noexcept
+  {
+    return ix == other.ix && iy == other.iy;
+  }
+};
+
+// 2D 地面网格柱键（按水平坐标 ix, iy 归类，用于整柱密度去噪）
+struct ColKeyHash
+{
+  size_t operator()(const ColKey & k) const noexcept
+  {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.ix)) * 73856093ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.iy)) * 19349663ULL;
+    return static_cast<size_t>(h);
+  }
+};
+
+// 3D 体素网格键（按 ix, iy, iz 合并同体素内的障碍点）
+struct VoxelKey
+{
+  int32_t ix;
+  int32_t iy;
+  int32_t iz;
+
+  bool operator==(const VoxelKey & other) const noexcept
+  {
+    return ix == other.ix && iy == other.iy && iz == other.iz;
+  }
+};
+
+// 3D 体素网格键（按 ix, iy, iz 合并同体素内的障碍点）
+struct VoxelKeyHash
+{
+  size_t operator()(const VoxelKey & k) const noexcept
+  {
+    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(k.ix)) * 73856093ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.iy)) * 19349663ULL;
+    h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.iz)) * 83492791ULL;
+    return static_cast<size_t>(h);
+  }
+};
+
+// 单个 3D 体素内的点坐标累加器（用于计算体素质心）
+struct VoxelAccum
+{
+  double sum_x{0.0};
+  double sum_y{0.0};
+  double sum_z{0.0};
+  int count{0};
+};
+
+// 节点运行参数集合（支持启动加载与 ros2 param set 在线热更新）
+struct Params
+{
+  // 坐标系与话题相关参数
+  std::string target_frame{"base_footprint"};           // 地面参考坐标系（地面 z = 0）
+  std::string scan_frame{"visual_scan_frame"};          // 虚拟 2D 激光坐标系（相机水平投影）
+  std::string camera_optical_frame_override{""};        // 可选：手动覆盖深度图光学帧名
+  bool publish_scan_frame_tf{true};                     // 是否自动发布 target_frame -> scan_frame 静态 TF
+
+  // 可选：解耦式相机外参静态 TF（例如 laser_link -> camera_link）
+  // 实车部署开启后，无需修改原工程的 robot_tf.yaml 即可接通相机 TF 树
+  bool publish_camera_extrinsic_tf{false};
+  std::string camera_parent_frame{"laser_link"};
+  std::string camera_child_frame{"camera_link"};
+  std::vector<double> camera_xyz{0.042936580, 0.055750330, -0.087401301};
+  std::vector<double> camera_rpy{-0.002016586, 0.026141056, -0.005177480};
+
+  // 高度过滤参数（相对 target_frame 地面 z = 0.0 m）
+  double min_obstacle_height{0.06};                     // 最小障碍高度（低于视为地面/地垫忽略）
+  double max_obstacle_height{1.20};                     // 最大障碍高度（高于视为高空横梁/天花板忽略）
+  double ground_slope_tolerance{0.005};                 // 随距离递增的地面坡度/俯仰角误差补偿系数（m/m）
+  double min_ground_height{-0.20};                      // 判定为“有效地面点”的最低高度下限
+
+  // 距离与视场角过滤参数（水平距离相对相机地面投影点）
+  double min_obstacle_distance{0.25};                   // 最小检测水平距离（m）
+  double max_obstacle_distance{3.00};                   // 最大检测水平距离（m）
+  double min_depth_raw{0.20};                           // 相机原始光轴深度下限（m）
+  double max_depth_raw{4.50};                           // 相机原始光轴深度上限（m）
+  double max_lateral_distance{2.00};                    // 横向检测半宽上限 |y|（m）
+  bool use_custom_fov{false};                           // 是否手动指定水平视场角（false 则按内参自动计算）
+  double fov_min_angle_deg{-43.0};                      // 自定义视场右边界角（度）
+  double fov_max_angle_deg{43.0};                       // 自定义视场左边界角（度）
+
+  // 降采样、图像 ROI 裁剪与去噪参数
+  int frame_stride{1};                                  // 帧采样步长（1=每帧都处理，2=每2帧处理1帧，按硬件负载调节）
+  int pixel_stride{2};                                  // 像素采样步长（2 表示每 2×2 采 1 点）
+  double roi_top_ratio{0.0};                            // 图像有效区域上边界比例 [0, 1]
+  double roi_bottom_ratio{1.0};                         // 图像有效区域下边界比例 [0, 1]
+  double roi_left_ratio{0.0};                           // 图像有效区域左边界比例 [0, 1]
+  double roi_right_ratio{1.0};                          // 图像有效区域右边界比例 [0, 1]
+  double voxel_size{0.05};                              // 体素网格边长（m，建议与代价地图分辨率一致）
+  int min_points_per_cell{4};                           // 单个 (ix, iy) 垂直柱内最少像素数（过滤孤立飞点）
+  int min_ground_points_per_beam{3};                    // 单条射线确认“前方为空地”所需最少地面/远景像素数
+
+  // 虚拟 2D LaserScan 输出参数
+  double scan_angle_increment_deg{0.75};                // 虚拟激光角分辨率（度）
+  double scan_range_min{0.20};                          // LaserScan 消息声明的最小测距（m）
+  double scan_range_max{10.0};                          // LaserScan 消息声明的最大测距（m，需大于清除半径）
+  bool clear_free_space{true};                          // 是否对已确认空地射线发 +inf 触发 Nav2 动态清除
+  // 近距底边盲区保护：防止障碍物贴近车头并压到图像底部时被射线追踪误擦除
+  double near_blind_guard_distance{0.50};               // 触发底边盲区保护的距离阈值（m）
+  double near_blind_bottom_ratio{0.15};                 // 判定为“压到图像底边”的底部高度占比
+
+  // 深度单位缩放、调试话题与 TF 超时参数
+  double depth_unit_scale{0.001};                       // 16UC1 深度缩放因子（毫米转米为 0.001）
+  bool publish_pointcloud{true};                        // 是否发布 /visual_obstacle/points 点云
+  bool publish_markers{true};                           // 是否发布 RViz 检测区域可视化 Marker
+  double tf_lookup_timeout_sec{0.05};                   // 查询相机到地面坐标系 TF 的超时时间（秒）
+};
+
+class DepthObstacleNode : public rclcpp::Node
+{
+public:
+  DepthObstacleNode()
+  : Node("depth_obstacle_node")
+  {
+    declareAndLoadParameters();
+
+    tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+    static_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
+    maybePublishCameraExtrinsicTf();
+
+    const std::string depth_topic = this->get_parameter("depth_image_topic").as_string();
+    const std::string info_topic = this->get_parameter("camera_info_topic").as_string();
+    const std::string scan_topic = this->get_parameter("output_scan_topic").as_string();
+    const std::string cloud_topic = this->get_parameter("output_points_topic").as_string();
+    const std::string markers_topic = this->get_parameter("output_markers_topic").as_string();
+    const bool use_best_effort = this->get_parameter("use_best_effort_qos").as_bool();
+
+    // 默认使用 RELIABLE QoS，避免 640×480（约 1.2 MB）大图在 UDP 分片传输时丢包，
+    // 同时匹配奥比中光 Gemini 336L 驱动（默认 RELIABLE）与 Gazebo ros_gz_bridge（RELIABLE）
+    auto sub_qos = use_best_effort ?
+      rclcpp::SensorDataQoS() :
+      rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
+    info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      info_topic, sub_qos,
+      std::bind(&DepthObstacleNode::cameraInfoCallback, this, std::placeholders::_1));
+
+    depth_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
+      depth_topic, sub_qos,
+      std::bind(&DepthObstacleNode::depthCallback, this, std::placeholders::_1));
+
+    auto pub_qos = rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
+    scan_pub_ = this->create_publisher<sensor_msgs::msg::LaserScan>(scan_topic, pub_qos);
+    cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(cloud_topic, pub_qos);
+    marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(markers_topic, pub_qos);
+
+    param_cb_handle_ = this->add_on_set_parameters_callback(
+      std::bind(&DepthObstacleNode::onParametersSet, this, std::placeholders::_1));
+
+    RCLCPP_INFO(
+      this->get_logger(),
+      "depth_obstacle_node started | depth=%s info=%s -> scan=%s points=%s | "
+      "height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm frame_stride=%d pixel_stride=%d voxel=%.3fm min_pts=%d",
+      depth_topic.c_str(), info_topic.c_str(), scan_topic.c_str(), cloud_topic.c_str(),
+      params_.min_obstacle_height, params_.max_obstacle_height,
+      params_.min_obstacle_distance, params_.max_obstacle_distance,
+      params_.max_lateral_distance, params_.frame_stride, params_.pixel_stride,
+      params_.voxel_size, params_.min_points_per_cell);
+  }
+
+private:
+  // 声明并加载所有 ROS 2 参数
+  void declareAndLoadParameters()
+  {
+    this->declare_parameter<std::string>("depth_image_topic", "/camera/depth/image_raw");
+    this->declare_parameter<std::string>("camera_info_topic", "/camera/depth/camera_info");
+    this->declare_parameter<std::string>("output_scan_topic", "/visual_obstacle/scan");
+    this->declare_parameter<std::string>("output_points_topic", "/visual_obstacle/points");
+    this->declare_parameter<std::string>("output_markers_topic", "/visual_obstacle/markers");
+    this->declare_parameter<bool>("use_best_effort_qos", false);
+
+    params_.target_frame = this->declare_parameter<std::string>("target_frame", params_.target_frame);
+    params_.scan_frame = this->declare_parameter<std::string>("scan_frame", params_.scan_frame);
+    params_.camera_optical_frame_override = this->declare_parameter<std::string>(
+      "camera_optical_frame_override", params_.camera_optical_frame_override);
+    params_.publish_scan_frame_tf = this->declare_parameter<bool>(
+      "publish_scan_frame_tf", params_.publish_scan_frame_tf);
+
+    params_.publish_camera_extrinsic_tf = this->declare_parameter<bool>(
+      "publish_camera_extrinsic_tf", params_.publish_camera_extrinsic_tf);
+    params_.camera_parent_frame = this->declare_parameter<std::string>(
+      "camera_parent_frame", params_.camera_parent_frame);
+    params_.camera_child_frame = this->declare_parameter<std::string>(
+      "camera_child_frame", params_.camera_child_frame);
+    params_.camera_xyz = this->declare_parameter<std::vector<double>>(
+      "camera_xyz", params_.camera_xyz);
+    params_.camera_rpy = this->declare_parameter<std::vector<double>>(
+      "camera_rpy", params_.camera_rpy);
+
+    params_.min_obstacle_height = this->declare_parameter<double>(
+      "min_obstacle_height", params_.min_obstacle_height);
+    params_.max_obstacle_height = this->declare_parameter<double>(
+      "max_obstacle_height", params_.max_obstacle_height);
+    params_.ground_slope_tolerance = this->declare_parameter<double>(
+      "ground_slope_tolerance", params_.ground_slope_tolerance);
+    params_.min_ground_height = this->declare_parameter<double>(
+      "min_ground_height", params_.min_ground_height);
+
+    params_.min_obstacle_distance = this->declare_parameter<double>(
+      "min_obstacle_distance", params_.min_obstacle_distance);
+    params_.max_obstacle_distance = this->declare_parameter<double>(
+      "max_obstacle_distance", params_.max_obstacle_distance);
+    params_.min_depth_raw = this->declare_parameter<double>(
+      "min_depth_raw", params_.min_depth_raw);
+    params_.max_depth_raw = this->declare_parameter<double>(
+      "max_depth_raw", params_.max_depth_raw);
+    params_.max_lateral_distance = this->declare_parameter<double>(
+      "max_lateral_distance", params_.max_lateral_distance);
+    params_.use_custom_fov = this->declare_parameter<bool>(
+      "use_custom_fov", params_.use_custom_fov);
+    params_.fov_min_angle_deg = this->declare_parameter<double>(
+      "fov_min_angle_deg", params_.fov_min_angle_deg);
+    params_.fov_max_angle_deg = this->declare_parameter<double>(
+      "fov_max_angle_deg", params_.fov_max_angle_deg);
+
+    params_.frame_stride = std::max(
+      1, static_cast<int>(this->declare_parameter<int>("frame_stride", params_.frame_stride)));
+    params_.pixel_stride = this->declare_parameter<int>("pixel_stride", params_.pixel_stride);
+    params_.roi_top_ratio = this->declare_parameter<double>("roi_top_ratio", params_.roi_top_ratio);
+    params_.roi_bottom_ratio = this->declare_parameter<double>(
+      "roi_bottom_ratio", params_.roi_bottom_ratio);
+    params_.roi_left_ratio = this->declare_parameter<double>(
+      "roi_left_ratio", params_.roi_left_ratio);
+    params_.roi_right_ratio = this->declare_parameter<double>(
+      "roi_right_ratio", params_.roi_right_ratio);
+    params_.voxel_size = this->declare_parameter<double>("voxel_size", params_.voxel_size);
+    params_.min_points_per_cell = this->declare_parameter<int>(
+      "min_points_per_cell", params_.min_points_per_cell);
+    params_.min_ground_points_per_beam = this->declare_parameter<int>(
+      "min_ground_points_per_beam", params_.min_ground_points_per_beam);
+
+    params_.scan_angle_increment_deg = this->declare_parameter<double>(
+      "scan_angle_increment_deg", params_.scan_angle_increment_deg);
+    params_.scan_range_min = this->declare_parameter<double>(
+      "scan_range_min", params_.scan_range_min);
+    params_.scan_range_max = this->declare_parameter<double>(
+      "scan_range_max", params_.scan_range_max);
+    params_.clear_free_space = this->declare_parameter<bool>(
+      "clear_free_space", params_.clear_free_space);
+    params_.near_blind_guard_distance = this->declare_parameter<double>(
+      "near_blind_guard_distance", params_.near_blind_guard_distance);
+    params_.near_blind_bottom_ratio = this->declare_parameter<double>(
+      "near_blind_bottom_ratio", params_.near_blind_bottom_ratio);
+
+    params_.depth_unit_scale = this->declare_parameter<double>(
+      "depth_unit_scale", params_.depth_unit_scale);
+    params_.publish_pointcloud = this->declare_parameter<bool>(
+      "publish_pointcloud", params_.publish_pointcloud);
+    params_.publish_markers = this->declare_parameter<bool>(
+      "publish_markers", params_.publish_markers);
+    params_.tf_lookup_timeout_sec = this->declare_parameter<double>(
+      "tf_lookup_timeout_sec", params_.tf_lookup_timeout_sec);
+  }
+
+  // 在线热调参回调：校验通过后实时生效，无需重启节点
+  rcl_interfaces::msg::SetParametersResult onParametersSet(
+    const std::vector<rclcpp::Parameter> & updates)
+  {
+    std::lock_guard<std::mutex> lock(param_mutex_);
+    Params next = params_;
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = true;
+
+    for (const auto & p : updates) {
+      const auto & name = p.get_name();
+      if (name == "target_frame") {
+        next.target_frame = p.as_string();
+      } else if (name == "scan_frame") {
+        next.scan_frame = p.as_string();
+      } else if (name == "camera_optical_frame_override") {
+        next.camera_optical_frame_override = p.as_string();
+      } else if (name == "publish_scan_frame_tf") {
+        next.publish_scan_frame_tf = p.as_bool();
+      } else if (name == "min_obstacle_height") {
+        next.min_obstacle_height = p.as_double();
+      } else if (name == "max_obstacle_height") {
+        next.max_obstacle_height = p.as_double();
+      } else if (name == "ground_slope_tolerance") {
+        next.ground_slope_tolerance = p.as_double();
+      } else if (name == "min_ground_height") {
+        next.min_ground_height = p.as_double();
+      } else if (name == "min_obstacle_distance") {
+        next.min_obstacle_distance = p.as_double();
+      } else if (name == "max_obstacle_distance") {
+        next.max_obstacle_distance = p.as_double();
+      } else if (name == "min_depth_raw") {
+        next.min_depth_raw = p.as_double();
+      } else if (name == "max_depth_raw") {
+        next.max_depth_raw = p.as_double();
+      } else if (name == "max_lateral_distance") {
+        next.max_lateral_distance = p.as_double();
+      } else if (name == "use_custom_fov") {
+        next.use_custom_fov = p.as_bool();
+      } else if (name == "fov_min_angle_deg") {
+        next.fov_min_angle_deg = p.as_double();
+      } else if (name == "fov_max_angle_deg") {
+        next.fov_max_angle_deg = p.as_double();
+      } else if (name == "frame_stride") {
+        next.frame_stride = static_cast<int>(p.as_int());
+      } else if (name == "pixel_stride") {
+        next.pixel_stride = static_cast<int>(p.as_int());
+      } else if (name == "roi_top_ratio") {
+        next.roi_top_ratio = p.as_double();
+      } else if (name == "roi_bottom_ratio") {
+        next.roi_bottom_ratio = p.as_double();
+      } else if (name == "roi_left_ratio") {
+        next.roi_left_ratio = p.as_double();
+      } else if (name == "roi_right_ratio") {
+        next.roi_right_ratio = p.as_double();
+      } else if (name == "voxel_size") {
+        next.voxel_size = p.as_double();
+      } else if (name == "min_points_per_cell") {
+        next.min_points_per_cell = static_cast<int>(p.as_int());
+      } else if (name == "min_ground_points_per_beam") {
+        next.min_ground_points_per_beam = static_cast<int>(p.as_int());
+      } else if (name == "scan_angle_increment_deg") {
+        next.scan_angle_increment_deg = p.as_double();
+      } else if (name == "scan_range_min") {
+        next.scan_range_min = p.as_double();
+      } else if (name == "scan_range_max") {
+        next.scan_range_max = p.as_double();
+      } else if (name == "clear_free_space") {
+        next.clear_free_space = p.as_bool();
+      } else if (name == "near_blind_guard_distance") {
+        next.near_blind_guard_distance = p.as_double();
+      } else if (name == "near_blind_bottom_ratio") {
+        next.near_blind_bottom_ratio = p.as_double();
+      } else if (name == "depth_unit_scale") {
+        next.depth_unit_scale = p.as_double();
+      } else if (name == "publish_pointcloud") {
+        next.publish_pointcloud = p.as_bool();
+      } else if (name == "publish_markers") {
+        next.publish_markers = p.as_bool();
+      } else if (name == "tf_lookup_timeout_sec") {
+        next.tf_lookup_timeout_sec = p.as_double();
+      }
+    }
+
+    if (next.min_obstacle_height >= next.max_obstacle_height) {
+      result.successful = false;
+      result.reason = "min_obstacle_height must be < max_obstacle_height";
+      return result;
+    }
+    if (next.min_obstacle_distance < 0.0 ||
+      next.min_obstacle_distance >= next.max_obstacle_distance)
+    {
+      result.successful = false;
+      result.reason = "min_obstacle_distance must be >= 0 and < max_obstacle_distance";
+      return result;
+    }
+    if (next.frame_stride < 1 || next.pixel_stride < 1 ||
+      next.voxel_size <= 0.005 || next.min_points_per_cell < 1 ||
+      next.min_ground_points_per_beam < 1)
+    {
+      result.successful = false;
+      result.reason =
+        "frame_stride>=1, pixel_stride>=1, voxel_size>0.005, "
+        "min_points_per_cell>=1, min_ground_points_per_beam>=1 required";
+      return result;
+    }
+    if (next.min_depth_raw < 0.0 || next.min_depth_raw >= next.max_depth_raw) {
+      result.successful = false;
+      result.reason = "min_depth_raw must be >= 0 and < max_depth_raw";
+      return result;
+    }
+    if (next.max_lateral_distance <= 0.0 || next.depth_unit_scale <= 0.0 ||
+      next.tf_lookup_timeout_sec < 0.0)
+    {
+      result.successful = false;
+      result.reason = "max_lateral_distance>0, depth_unit_scale>0, tf_lookup_timeout_sec>=0 required";
+      return result;
+    }
+    if (next.roi_left_ratio < 0.0 || next.roi_right_ratio > 1.0 ||
+      next.roi_left_ratio >= next.roi_right_ratio ||
+      next.roi_top_ratio < 0.0 || next.roi_bottom_ratio > 1.0 ||
+      next.roi_top_ratio >= next.roi_bottom_ratio)
+    {
+      result.successful = false;
+      result.reason = "ROI ratios must satisfy 0 <= start < end <= 1";
+      return result;
+    }
+    if (next.near_blind_guard_distance < 0.0 ||
+      next.near_blind_bottom_ratio < 0.0 || next.near_blind_bottom_ratio > 0.5)
+    {
+      result.successful = false;
+      result.reason = "near_blind_guard_distance>=0 and near_blind_bottom_ratio in [0.0, 0.5] required";
+      return result;
+    }
+    if (next.scan_angle_increment_deg <= 0.05 || next.scan_angle_increment_deg > 10.0) {
+      result.successful = false;
+      result.reason = "scan_angle_increment_deg must be in (0.05, 10.0]";
+      return result;
+    }
+    if (next.fov_min_angle_deg >= next.fov_max_angle_deg) {
+      result.successful = false;
+      result.reason = "fov_min_angle_deg must be < fov_max_angle_deg";
+      return result;
+    }
+
+    params_ = next;
+    RCLCPP_INFO(
+      this->get_logger(),
+      "Updated params: height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm "
+      "slope=%.4f voxel=%.3fm min_pts=%d frame_stride=%d pixel_stride=%d",
+      params_.min_obstacle_height, params_.max_obstacle_height,
+      params_.min_obstacle_distance, params_.max_obstacle_distance,
+      params_.max_lateral_distance, params_.ground_slope_tolerance,
+      params_.voxel_size, params_.min_points_per_cell,
+      params_.frame_stride, params_.pixel_stride);
+    return result;
+  }
+
+  // 相机内参回调：缓存焦距 (fx, fy) 与主点 (cx, cy)
+  void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg)
+  {
+    const double fx = msg->k[0];
+    const double fy = msg->k[4];
+    const double cx = msg->k[2];
+    const double cy = msg->k[5];
+    if (fx <= 0.0 || fy <= 0.0 || msg->width == 0 || msg->height == 0) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(info_mutex_);
+    fx_ = fx;
+    fy_ = fy;
+    cx_ = cx;
+    cy_ = cy;
+    info_width_ = msg->width;
+    info_height_ = msg->height;
+    info_frame_id_ = msg->header.frame_id;
+    has_camera_info_ = true;
+  }
+
+  // 可选发布相机外参静态 TF（实车免改原工程 robot_tf.yaml）
+  void maybePublishCameraExtrinsicTf()
+  {
+    if (!params_.publish_camera_extrinsic_tf) {
+      return;
+    }
+    if (params_.camera_xyz.size() != 3 || params_.camera_rpy.size() != 3) {
+      RCLCPP_ERROR(
+        this->get_logger(),
+        "publish_camera_extrinsic_tf is true but camera_xyz / camera_rpy must each have 3 values!");
+      return;
+    }
+    geometry_msgs::msg::TransformStamped tf_msg;
+    tf_msg.header.stamp = this->get_clock()->now();
+    tf_msg.header.frame_id = params_.camera_parent_frame;
+    tf_msg.child_frame_id = params_.camera_child_frame;
+    tf_msg.transform.translation.x = params_.camera_xyz[0];
+    tf_msg.transform.translation.y = params_.camera_xyz[1];
+    tf_msg.transform.translation.z = params_.camera_xyz[2];
+    tf2::Quaternion q;
+    q.setRPY(params_.camera_rpy[0], params_.camera_rpy[1], params_.camera_rpy[2]);
+    tf_msg.transform.rotation.x = q.x();
+    tf_msg.transform.rotation.y = q.y();
+    tf_msg.transform.rotation.z = q.z();
+    tf_msg.transform.rotation.w = q.w();
+    static_tf_broadcaster_->sendTransform(tf_msg);
+
+    RCLCPP_INFO(
+      this->get_logger(),
+      "Published decoupled camera extrinsic TF %s -> %s xyz=[%.3f, %.3f, %.3f] rpy=[%.3f, %.3f, %.3f]",
+      params_.camera_parent_frame.c_str(), params_.camera_child_frame.c_str(),
+      params_.camera_xyz[0], params_.camera_xyz[1], params_.camera_xyz[2],
+      params_.camera_rpy[0], params_.camera_rpy[1], params_.camera_rpy[2]);
+  }
+
+  // 发布 target_frame -> visual_scan_frame 静态 TF（相机在地面的水平投影坐标系）
+  void maybePublishScanFrameTf(
+    const Params & cfg,
+    const rclcpp::Time & stamp,
+    double cam_x,
+    double cam_y,
+    double cam_yaw)
+  {
+    if (!cfg.publish_scan_frame_tf) {
+      return;
+    }
+    if (scan_tf_published_ &&
+      last_tf_target_frame_ == cfg.target_frame &&
+      last_tf_scan_frame_ == cfg.scan_frame &&
+      std::abs(cam_x - last_cam_x_) < 1e-3 &&
+      std::abs(cam_y - last_cam_y_) < 1e-3 &&
+      std::abs(cam_yaw - last_cam_yaw_) < 1e-3)
+    {
+      return;
+    }
+
+    geometry_msgs::msg::TransformStamped tf_msg;
+    tf_msg.header.stamp = stamp;
+    tf_msg.header.frame_id = cfg.target_frame;
+    tf_msg.child_frame_id = cfg.scan_frame;
+    tf_msg.transform.translation.x = cam_x;
+    tf_msg.transform.translation.y = cam_y;
+    tf_msg.transform.translation.z = 0.0;
+    tf2::Quaternion q;
+    q.setRPY(0.0, 0.0, cam_yaw);
+    tf_msg.transform.rotation.x = q.x();
+    tf_msg.transform.rotation.y = q.y();
+    tf_msg.transform.rotation.z = q.z();
+    tf_msg.transform.rotation.w = q.w();
+
+    static_tf_broadcaster_->sendTransform(tf_msg);
+
+    scan_tf_published_ = true;
+    last_tf_target_frame_ = cfg.target_frame;
+    last_tf_scan_frame_ = cfg.scan_frame;
+    last_cam_x_ = cam_x;
+    last_cam_y_ = cam_y;
+    last_cam_yaw_ = cam_yaw;
+
+    RCLCPP_INFO(
+      this->get_logger(),
+      "Published static TF %s -> %s (x=%.3f, y=%.3f, z=0.000, yaw=%.3f rad)",
+      cfg.target_frame.c_str(), cfg.scan_frame.c_str(), cam_x, cam_y, cam_yaw);
+  }
+
+  // 深度图主回调：解码 -> TF 反投影 -> 高度/距离过滤 -> 柱体素去噪 -> 生成扫描与点云
+  void depthCallback(const sensor_msgs::msg::Image::SharedPtr msg)
+  {
+    double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
+    uint32_t info_w = 0, info_h = 0;
+    std::string info_frame;
+    {
+      std::lock_guard<std::mutex> lock(info_mutex_);
+      if (!has_camera_info_) {
+        RCLCPP_WARN_THROTTLE(
+          this->get_logger(), *this->get_clock(), 3000,
+          "Waiting for camera_info...");
+        return;
+      }
+      fx = fx_;
+      fy = fy_;
+      cx = cx_;
+      cy = cy_;
+      info_w = info_width_;
+      info_h = info_height_;
+      info_frame = info_frame_id_;
+    }
+
+    Params cfg;
+    {
+      std::lock_guard<std::mutex> lock(param_mutex_);
+      cfg = params_;
+    }
+
+    // 帧级降频：frame_stride = 1 时每帧都处理；= N 时每 N 帧处理 1 帧，跳过帧直接返回零算力开销
+    const uint64_t frame_idx = frame_counter_++;
+    if (cfg.frame_stride > 1 && (frame_idx % static_cast<uint64_t>(cfg.frame_stride)) != 0) {
+      return;
+    }
+
+    // [1/6] 编码格式与数据缓冲区边界校验（防止异常/截断深度帧越界访问）
+    const bool is_16u = (msg->encoding == "16UC1" || msg->encoding == "mono16");
+    const bool is_32f = (msg->encoding == "32FC1");
+    if (!is_16u && !is_32f) {
+      RCLCPP_ERROR_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000,
+        "Unsupported depth image encoding: '%s' (expected 16UC1 or 32FC1)",
+        msg->encoding.c_str());
+      return;
+    }
+    const size_t elem_size = is_16u ? sizeof(uint16_t) : sizeof(float);
+    if (msg->width == 0 || msg->height == 0 ||
+      msg->step < static_cast<size_t>(msg->width) * elem_size ||
+      msg->data.size() < static_cast<size_t>(msg->height) * msg->step)
+    {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 3000,
+        "Invalid or truncated depth image buffer (%ux%u, step=%u, bytes=%zu)",
+        msg->width, msg->height, msg->step, msg->data.size());
+      return;
+    }
+
+    // [2/6] 查询相机光学坐标系 -> 地面参考系（target_frame）TF，并发布水平扫描坐标系
+    std::string optical_frame = cfg.camera_optical_frame_override;
+    if (optical_frame.empty()) {
+      optical_frame = msg->header.frame_id.empty() ? info_frame : msg->header.frame_id;
+    }
+    if (optical_frame.empty()) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 3000,
+        "Depth image has empty frame_id and camera_optical_frame_override is not set.");
+      return;
+    }
+
+    geometry_msgs::msg::TransformStamped tf_cam_to_base;
+    try {
+      tf_cam_to_base = tf_buffer_->lookupTransform(
+        cfg.target_frame, optical_frame, tf2::TimePointZero,
+        tf2::durationFromSec(cfg.tf_lookup_timeout_sec));
+    } catch (const tf2::TransformException & ex) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "TF lookup %s <- %s failed: %s",
+        cfg.target_frame.c_str(), optical_frame.c_str(), ex.what());
+      return;
+    }
+
+    const auto & tr = tf_cam_to_base.transform.translation;
+    const auto & rq = tf_cam_to_base.transform.rotation;
+    tf2::Matrix3x3 rot(tf2::Quaternion(rq.x, rq.y, rq.z, rq.w));
+    const double r00 = rot[0][0], r01 = rot[0][1], r02 = rot[0][2];
+    const double r10 = rot[1][0], r11 = rot[1][1], r12 = rot[1][2];
+    const double r20 = rot[2][0], r21 = rot[2][1], r22 = rot[2][2];
+    const double tx = tr.x;
+    const double ty = tr.y;
+    const double tz = tr.z;
+
+    // 将相机光轴 +Z 投影到地面水平 XY 平面，求出 visual_scan_frame 的水平朝向角 cam_yaw
+    const double fwd_x = r02;
+    const double fwd_y = r12;
+    const double cam_yaw = (std::hypot(fwd_x, fwd_y) > 1e-4) ? std::atan2(fwd_y, fwd_x) : 0.0;
+    const double cos_yaw = std::cos(cam_yaw);
+    const double sin_yaw = std::sin(cam_yaw);
+
+    maybePublishScanFrameTf(cfg, msg->header.stamp, tx, ty, cam_yaw);
+
+    // 若深度图分辨率与 CameraInfo 声明不一致，按比例缩放相机内参
+    const double scale_x = static_cast<double>(msg->width) / static_cast<double>(info_w);
+    const double scale_y = static_cast<double>(msg->height) / static_cast<double>(info_h);
+    const double inv_fx = 1.0 / (fx * scale_x);
+    const double inv_fy = 1.0 / (fy * scale_y);
+    const double scx = cx * scale_x;
+    const double scy = cy * scale_y;
+
+    // 计算虚拟 LaserScan 的水平角范围（位于 visual_scan_frame 下）
+    constexpr double kDegToRad = M_PI / 180.0;
+    double angle_min = 0.0;
+    double angle_max = 0.0;
+    if (cfg.use_custom_fov) {
+      angle_min = cfg.fov_min_angle_deg * kDegToRad;
+      angle_max = cfg.fov_max_angle_deg * kDegToRad;
+    } else {
+      // 图像右边缘 u = width - 1 对应负角度（右侧），左边缘 u = 0 对应正角度（左侧）
+      angle_min = -std::atan2((static_cast<double>(msg->width) - scx) * inv_fx, 1.0);
+      angle_max = std::atan2(scx * inv_fx, 1.0);
+    }
+
+    const double angle_inc = cfg.scan_angle_increment_deg * kDegToRad;
+    const int num_beams = std::max(
+      2, static_cast<int>(std::floor((angle_max - angle_min) / angle_inc)) + 1);
+    const double inv_angle_inc = 1.0 / angle_inc;
+
+    // [3/6] 准备虚拟 LaserScan 角度网格并复用帧缓存（避免高频重复堆分配）
+    clear_votes_.assign(static_cast<size_t>(num_beams), 0);
+    obs_at_bottom_.assign(static_cast<size_t>(num_beams), 0);
+    min_floor_dist_.assign(
+      static_cast<size_t>(num_beams), std::numeric_limits<double>::infinity());
+    voxels_.clear();
+    col_counts_.clear();
+    if (voxels_.bucket_count() < 4096) {
+      voxels_.reserve(4096);
+    }
+    if (col_counts_.bucket_count() < 2048) {
+      col_counts_.reserve(2048);
+    }
+
+    const uint32_t u_start = static_cast<uint32_t>(
+      std::clamp(cfg.roi_left_ratio, 0.0, 1.0) * msg->width);
+    const uint32_t u_end = static_cast<uint32_t>(
+      std::clamp(cfg.roi_right_ratio, 0.0, 1.0) * msg->width);
+    const uint32_t v_start = static_cast<uint32_t>(
+      std::clamp(cfg.roi_top_ratio, 0.0, 1.0) * msg->height);
+    const uint32_t v_end = static_cast<uint32_t>(
+      std::clamp(cfg.roi_bottom_ratio, 0.0, 1.0) * msg->height);
+    const uint32_t bottom_guard_v = v_end - static_cast<uint32_t>(
+      std::clamp(cfg.near_blind_bottom_ratio, 0.0, 0.5) * (v_end > v_start ? (v_end - v_start) : 0));
+    const uint32_t stride = static_cast<uint32_t>(std::max(1, cfg.pixel_stride));
+    const double inv_voxel = 1.0 / cfg.voxel_size;
+
+    const uint8_t * data_ptr = msg->data.data();
+    const size_t row_step = msg->step;
+
+    // [4/6] 遍历 ROI 像素：深度解码 -> 反投影到地面系 -> 高度/距离过滤 -> 体素累积与空地投票
+    for (uint32_t v = v_start; v < v_end; v += stride) {
+      const double norm_y = (static_cast<double>(v) - scy) * inv_fy;
+      const uint8_t * row_ptr = data_ptr + static_cast<size_t>(v) * row_step;
+
+      for (uint32_t u = u_start; u < u_end; u += stride) {
+        double depth_m = 0.0;
+        bool is_pos_inf = false;
+
+        if (is_16u) {
+          uint16_t raw = 0;
+          std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(uint16_t), sizeof(uint16_t));
+          if (raw == 0) {
+            continue;
+          }
+          depth_m = static_cast<double>(raw) * cfg.depth_unit_scale;
+        } else {
+          float raw = 0.0f;
+          std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(float), sizeof(float));
+          if (std::isnan(raw) || raw <= 0.0f) {
+            continue;
+          }
+          if (std::isinf(raw)) {
+            if (raw > 0.0f) {
+              is_pos_inf = true;
+            } else {
+              continue;
+            }
+          } else {
+            depth_m = static_cast<double>(raw);
+          }
+        }
+
+        const double norm_x = (static_cast<double>(u) - scx) * inv_fx;
+
+        // 处理 +inf 远距开阔射线（Gazebo 深度相机中常见，用于确认空地清除历史障碍）
+        if (is_pos_inf) {
+          if (cfg.clear_free_space) {
+            const double dx_b = r00 * norm_x + r01 * norm_y + r02;
+            const double dy_b = r10 * norm_x + r11 * norm_y + r12;
+            const double dz_b = r20 * norm_x + r21 * norm_y + r22;
+            // 仅计入近似水平或向下的开阔射线，排除朝向天空/天花板的射线
+            if (dz_b <= 0.15) {
+              const double xs = cos_yaw * dx_b + sin_yaw * dy_b;
+              const double ys = -sin_yaw * dx_b + cos_yaw * dy_b;
+              if (xs > 1e-3) {
+                const double bearing = std::atan2(ys, xs);
+                const int b = static_cast<int>(std::floor((bearing - angle_min) * inv_angle_inc));
+                if (b >= 0 && b < num_beams) {
+                  clear_votes_[static_cast<size_t>(b)]++;
+                }
+              }
+            }
+          }
+          continue;
+        }
+
+        if (depth_m < cfg.min_depth_raw) {
+          continue;
+        }
+
+        // 将相机光学坐标系 3D 点变换到地面参考系 target_frame（base_footprint）
+        const double x_opt = norm_x * depth_m;
+        const double y_opt = norm_y * depth_m;
+        const double z_opt = depth_m;
+
+        const double dx_base = r00 * x_opt + r01 * y_opt + r02 * z_opt;
+        const double dy_base = r10 * x_opt + r11 * y_opt + r12 * z_opt;
+        const double z_base = r20 * x_opt + r21 * y_opt + r22 * z_opt + tz;
+        const double x_base = dx_base + tx;
+        const double y_base = dy_base + ty;
+
+        // 转换到相机地面水平投影坐标系（visual_scan_frame）
+        const double x_scan = cos_yaw * dx_base + sin_yaw * dy_base;
+        const double y_scan = -sin_yaw * dx_base + cos_yaw * dy_base;
+        if (x_scan <= 0.0) {
+          continue;
+        }
+
+        const double horiz_dist = std::hypot(x_scan, y_scan);
+        const double bearing = std::atan2(y_scan, x_scan);
+        const int beam_idx = static_cast<int>(std::floor((bearing - angle_min) * inv_angle_inc));
+        if (beam_idx < 0 || beam_idx >= num_beams) {
+          continue;
+        }
+
+        // 超过原始最大测距的远景点：只要高度在上限内，同样可作为前方空地的清除证据
+        if (depth_m > cfg.max_depth_raw) {
+          if (cfg.clear_free_space && z_base <= cfg.max_obstacle_height) {
+            clear_votes_[static_cast<size_t>(beam_idx)]++;
+          }
+          continue;
+        }
+
+        const double effective_min_h =
+          cfg.min_obstacle_height + cfg.ground_slope_tolerance * horiz_dist;
+
+        const bool in_height = (z_base >= effective_min_h && z_base <= cfg.max_obstacle_height);
+        const bool in_dist =
+          (horiz_dist >= cfg.min_obstacle_distance && horiz_dist <= cfg.max_obstacle_distance);
+        const bool in_lat = (std::abs(y_scan) <= cfg.max_lateral_distance);
+
+        if (in_height && in_dist && in_lat) {
+          if (v >= bottom_guard_v) {
+            obs_at_bottom_[static_cast<size_t>(beam_idx)] = 1;
+          }
+          const int32_t ix = static_cast<int32_t>(std::floor(x_base * inv_voxel));
+          const int32_t iy = static_cast<int32_t>(std::floor(y_base * inv_voxel));
+          const int32_t iz = static_cast<int32_t>(std::floor(z_base * inv_voxel));
+          VoxelKey key{ix, iy, iz};
+          auto & acc = voxels_[key];
+          acc.sum_x += x_base;
+          acc.sum_y += y_base;
+          acc.sum_z += z_base;
+          acc.count += 1;
+          col_counts_[ColKey{ix, iy}] += 1;
+        } else if (cfg.clear_free_space) {
+          // 确认前方为空地的两种有效证据：
+          // (1) 在有效检测距离内拍到了地面点；或
+          // (2) 拍到了超出 max_obstacle_distance 且不在高空的远景点
+          const bool is_floor_clear =
+            (z_base < effective_min_h && z_base >= cfg.min_ground_height &&
+            horiz_dist >= cfg.min_obstacle_distance);
+          const bool is_far_clear =
+            (horiz_dist > cfg.max_obstacle_distance && z_base <= cfg.max_obstacle_height);
+          if (is_floor_clear) {
+            clear_votes_[static_cast<size_t>(beam_idx)]++;
+            double & mfd = min_floor_dist_[static_cast<size_t>(beam_idx)];
+            if (horiz_dist < mfd) {
+              mfd = horiz_dist;
+            }
+          } else if (is_far_clear) {
+            clear_votes_[static_cast<size_t>(beam_idx)]++;
+          }
+        }
+      }
+    }
+
+    // [5/6] 2D 垂直柱体素去噪，生成去噪后的障碍点云与虚拟 2D LaserScan 距离数组
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    sensor_msgs::msg::LaserScan scan_msg;
+    scan_msg.header.stamp = msg->header.stamp;
+    scan_msg.header.frame_id = cfg.scan_frame;
+    scan_msg.angle_min = static_cast<float>(angle_min);
+    scan_msg.angle_max = static_cast<float>(angle_min + (num_beams - 1) * angle_inc);
+    scan_msg.angle_increment = static_cast<float>(angle_inc);
+    scan_msg.time_increment = 0.0f;
+    scan_msg.scan_time = 0.1f;
+    scan_msg.range_min = static_cast<float>(
+      std::min(cfg.scan_range_min, cfg.min_obstacle_distance));
+    scan_msg.range_max = static_cast<float>(
+      std::max(cfg.scan_range_max, cfg.max_obstacle_distance + 2.0));
+    scan_msg.ranges.assign(static_cast<size_t>(num_beams), kNan);
+
+    cloud_xyz_.clear();
+    if (cfg.publish_pointcloud) {
+      cloud_xyz_.reserve(voxels_.size() * 3);
+    }
+
+    size_t obstacle_voxel_count = 0;
+    for (const auto & kv : voxels_) {
+      const auto & key = kv.first;
+      const auto & acc = kv.second;
+      // 按整根 2D 地面垂直柱 (ix, iy) 统计点数，避免 8~11 cm 矮路沿在 2~3 m 远处
+      // 被沿 Z 轴切碎到多个体素而漏检，同时仍能干净滤除孤立飞点噪点
+      auto col_it = col_counts_.find(ColKey{key.ix, key.iy});
+      if (col_it == col_counts_.end() || col_it->second < cfg.min_points_per_cell) {
+        continue;
+      }
+      obstacle_voxel_count++;
+      const double inv_n = 1.0 / static_cast<double>(acc.count);
+      const double px = acc.sum_x * inv_n;
+      const double py = acc.sum_y * inv_n;
+      const double pz = acc.sum_z * inv_n;
+
+      if (cfg.publish_pointcloud) {
+        cloud_xyz_.push_back(static_cast<float>(px));
+        cloud_xyz_.push_back(static_cast<float>(py));
+        cloud_xyz_.push_back(static_cast<float>(pz));
+      }
+
+      const double dx = px - tx;
+      const double dy = py - ty;
+      const double xs = cos_yaw * dx + sin_yaw * dy;
+      const double ys = -sin_yaw * dx + cos_yaw * dy;
+      if (xs <= 0.0) {
+        continue;
+      }
+      const double dist = std::hypot(xs, ys);
+      const double bearing = std::atan2(ys, xs);
+      const int b = static_cast<int>(std::floor((bearing - angle_min) * inv_angle_inc));
+      if (b >= 0 && b < num_beams) {
+        const float r = static_cast<float>(dist);
+        float & cur = scan_msg.ranges[static_cast<size_t>(b)];
+        if (std::isnan(cur) || r < cur) {
+          cur = r;
+        }
+      }
+    }
+
+    // [6/6] 近距底边盲区防误擦保护与话题发布：
+    // 当障碍物贴近车头（<= near_blind_guard_distance）且被图像底边裁切或前方已看不到地面时，
+    // 将该射线的 scan 置为 NaN（禁止射线追踪清除），改由仅标记不清除的 /visual_obstacle/points 兜底锁住障碍
+    for (int b = 0; b < num_beams; ++b) {
+      float & cur = scan_msg.ranges[static_cast<size_t>(b)];
+      if (std::isfinite(cur)) {
+        if (cur <= cfg.near_blind_guard_distance &&
+          (obs_at_bottom_[static_cast<size_t>(b)] != 0 ||
+          min_floor_dist_[static_cast<size_t>(b)] >= cur))
+        {
+          cur = kNan;
+        }
+      } else if (cfg.clear_free_space &&
+        clear_votes_[static_cast<size_t>(b)] >= cfg.min_ground_points_per_beam)
+      {
+        cur = kInf;
+      }
+    }
+
+    scan_pub_->publish(scan_msg);
+
+    if (cfg.publish_pointcloud) {
+      publishPointCloud(msg->header.stamp, cfg.target_frame, cloud_xyz_);
+    }
+
+    if (cfg.publish_markers && marker_pub_->get_subscription_count() > 0) {
+      publishRoiMarkers(msg->header.stamp, cfg, angle_min, angle_max, obstacle_voxel_count);
+    }
+  }
+
+  // 打包并发布去噪后的 3D 障碍物 PointCloud2（位于 target_frame）
+  void publishPointCloud(
+    const builtin_interfaces::msg::Time & stamp,
+    const std::string & frame_id,
+    const std::vector<float> & xyz)
+  {
+    const uint32_t num_points = static_cast<uint32_t>(xyz.size() / 3);
+    sensor_msgs::msg::PointCloud2 cloud;
+    cloud.header.stamp = stamp;
+    cloud.header.frame_id = frame_id;
+    cloud.height = 1;
+    cloud.width = num_points;
+    cloud.is_bigendian = false;
+    cloud.is_dense = true;
+    cloud.point_step = 3 * sizeof(float);
+    cloud.row_step = cloud.point_step * num_points;
+
+    cloud.fields.resize(3);
+    const char * names[3] = {"x", "y", "z"};
+    for (int i = 0; i < 3; ++i) {
+      cloud.fields[i].name = names[i];
+      cloud.fields[i].offset = static_cast<uint32_t>(i * sizeof(float));
+      cloud.fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
+      cloud.fields[i].count = 1;
+    }
+
+    cloud.data.resize(cloud.row_step);
+    if (num_points > 0) {
+      std::memcpy(cloud.data.data(), xyz.data(), cloud.row_step);
+    }
+    cloud_pub_->publish(cloud);
+  }
+
+  // 发布 RViz 检测扇区边界线与参数状态文字 Marker（仅在有订阅者时生成）
+  void publishRoiMarkers(
+    const builtin_interfaces::msg::Time & stamp,
+    const Params & cfg,
+    double angle_min,
+    double angle_max,
+    size_t obstacle_voxels)
+  {
+    visualization_msgs::msg::MarkerArray arr;
+
+    // 1. 绘制最小/最大障碍高度两层水平扇形检测边界框
+    auto makeArc = [&](int id, double z_h, float r, float g, float b) {
+        visualization_msgs::msg::Marker m;
+        m.header.stamp = stamp;
+        m.header.frame_id = cfg.scan_frame;
+        m.ns = "visual_detection_roi";
+        m.id = id;
+        m.type = visualization_msgs::msg::Marker::LINE_STRIP;
+        m.action = visualization_msgs::msg::Marker::ADD;
+        m.scale.x = 0.02;
+        m.color.r = r;
+        m.color.g = g;
+        m.color.b = b;
+        m.color.a = 0.85f;
+
+        const int steps = 24;
+        auto pushPt = [&](double rad, double ang) {
+            geometry_msgs::msg::Point pt;
+            pt.x = rad * std::cos(ang);
+            pt.y = std::clamp(rad * std::sin(ang), -cfg.max_lateral_distance, cfg.max_lateral_distance);
+            pt.z = z_h;
+            m.points.push_back(pt);
+          };
+
+        // 内弧（min_obstacle_distance）
+        for (int i = 0; i <= steps; ++i) {
+          const double a = angle_min + (angle_max - angle_min) * i / steps;
+          pushPt(cfg.min_obstacle_distance, a);
+        }
+        // 外弧（max_obstacle_distance，反向遍历构成闭合扇形）
+        for (int i = steps; i >= 0; --i) {
+          const double a = angle_min + (angle_max - angle_min) * i / steps;
+          pushPt(cfg.max_obstacle_distance, a);
+        }
+        pushPt(cfg.min_obstacle_distance, angle_min);
+        return m;
+      };
+
+    arr.markers.push_back(makeArc(0, cfg.min_obstacle_height, 0.1f, 0.9f, 0.3f));
+    arr.markers.push_back(makeArc(1, cfg.max_obstacle_height, 0.2f, 0.6f, 1.0f));
+
+    // 2. 绘制检测范围与当前体素数量的状态文字标记
+    visualization_msgs::msg::Marker text;
+    text.header.stamp = stamp;
+    text.header.frame_id = cfg.scan_frame;
+    text.ns = "visual_detection_roi";
+    text.id = 2;
+    text.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+    text.action = visualization_msgs::msg::Marker::ADD;
+    text.pose.position.x = cfg.min_obstacle_distance + 0.3;
+    text.pose.position.y = 0.0;
+    text.pose.position.z = cfg.max_obstacle_height + 0.15;
+    text.scale.z = 0.14;
+    text.color.r = 1.0f;
+    text.color.g = 1.0f;
+    text.color.b = 0.2f;
+    text.color.a = 0.95f;
+    char buf[192];
+    std::snprintf(
+      buf, sizeof(buf),
+      "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Voxels=%zu",
+      cfg.min_obstacle_height, cfg.max_obstacle_height,
+      cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+      obstacle_voxels);
+    text.text = buf;
+    arr.markers.push_back(text);
+
+    marker_pub_->publish(arr);
+  }
+
+  Params params_;
+  std::mutex param_mutex_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
+
+  std::mutex info_mutex_;
+  bool has_camera_info_{false};
+  double fx_{0.0}, fy_{0.0}, cx_{0.0}, cy_{0.0};
+  uint32_t info_width_{0}, info_height_{0};
+  std::string info_frame_id_;
+
+  std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_tf_broadcaster_;
+
+  bool scan_tf_published_{false};
+  std::string last_tf_target_frame_;
+  std::string last_tf_scan_frame_;
+  double last_cam_x_{0.0}, last_cam_y_{0.0}, last_cam_yaw_{0.0};
+  uint64_t frame_counter_{0};
+
+  // 复用的单帧处理缓存（减少高频回调下的堆内存分配开销）
+  std::vector<int> clear_votes_;
+  std::vector<uint8_t> obs_at_bottom_;
+  std::vector<double> min_floor_dist_;
+  std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash> voxels_;
+  std::unordered_map<ColKey, int, ColKeyHash> col_counts_;
+  std::vector<float> cloud_xyz_;
+
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
+  rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr scan_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+};
+
+}  // namespace visual_obstacle_avoidance
+
+int main(int argc, char ** argv)
+{
+  rclcpp::init(argc, argv);
+  rclcpp::spin(std::make_shared<visual_obstacle_avoidance::DepthObstacleNode>());
+  rclcpp::shutdown();
+  return 0;
+}

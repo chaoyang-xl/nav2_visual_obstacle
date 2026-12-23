@@ -1,0 +1,17 @@
+# IDE & editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ROS 2 / colcon / CMake build artifacts
+build/
+install/
+log/
+compile_commands.json
+
+# Python cache
+__pycache__/
+*.py[cod]
