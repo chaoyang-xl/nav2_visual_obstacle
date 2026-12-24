@@ -9,7 +9,7 @@
 - **双深度编码自动识别**：自动兼容实车 `16UC1`（毫米，如奥比中光 Gemini 336L）与仿真 `32FC1`（米，Gazebo 深度相机）。
 - **零源码侵入解耦接入**：内置可选静态外参 TF 发布（`publish_camera_extrinsic_tf`），无需修改原机器人底盘/导航源码。
 - **2D 垂直柱体素去噪**：按水平网格柱 `(ix, iy)` 统计障碍像素密度，既能干净滤除孤立飞点，又不会把 8~11 cm 矮路沿沿 Z 轴切碎漏检。
-- **近距底边盲区防误擦保护**：障碍物贴近车头压入画面底边时，虚拟激光自动置 `NaN` 禁止误擦，改由仅标记不清除的点云源兜底锁住障碍。
+- **体素物理张角连续投影**：按 2D 网格柱物理宽度展开连续水平射线区间，消除近中距实心障碍内部的 `+inf` 漏穿。
 - **严谨空地动态清除**：仅在某方向明确观测到足够数量的有效地面点或远景点时才发布 `+inf` 清除旧障碍，黑区/反光/视野外一律发 `NaN` 不误清。
 - **全参数在线热调**：高度、距离、去噪、帧步长（`frame_stride`）、像素步长（`pixel_stride`）均支持 `ros2 param set` 实时生效，无需重启节点。
 
@@ -24,7 +24,8 @@ nav2_visual_obstacle/
 ├── config/
 │   └── visual_obstacle_params.yaml      # 全量参数配置文件
 ├── imgs/
-│   └── Nav2_Distance.png                # 视觉与 Nav2 距离区间对照图
+│   ├── Nav2_Distance.png                # 视觉检测与 Nav2 距离范围
+│   └── Nav2_Height.png                  # 障碍高度与地面过滤
 ├── launch/
 │   └── nav2_visual_obstacle.launch.py
 └── src/
@@ -38,16 +39,16 @@ nav2_visual_obstacle/
   │
   ├─ [1] 帧级/像素级降采样 (frame_stride / pixel_stride) & 编码解码 (16UC1 / 32FC1)
   ├─ [2] TF 反投影到地面坐标系 base_footprint (z = 0)，自动发布水平投影帧 visual_scan_frame
-  ├─ [3] 高度四分区过滤 + 水平距离 [0.25, 3.00]m + 横向 |y| <= 2.00m 裁剪
+  ├─ [3] 高度四分区过滤 + 水平距离 [0.25, 6.00]m + 横向 |y| <= 4.00m 裁剪
   │        z > max_obstacle_height                       ──► 忽略（横梁/天花板）
-  │        min_h + slope * d <= z <= max_obstacle_height ──► 障碍点（累计体素与 2D 柱计数）
+  │        min_h + slope * d <= z <= max_obstacle_height ──► 障碍点（按 2D 柱统计，按需累计调试体素）
   │        min_ground_height <= z < min_h + slope * d    ──► 有效地面点（空地清除投票）
   │        z < min_ground_height                         ──► 异常地下噪点（丢弃）
-  ├─ [4] 2D 垂直柱体素去噪 (col_count >= min_points_per_cell)
-  ├─ [5] 近距底边盲区防误擦保护 (<= 0.50m 且压底边 15% 或前方无地面 -> scan 置 NaN)
-  └─ [6] 双源输出接入 Nav2 独立图层 visual_obstacle_layer
-           ├─ /visual_obstacle/scan    (LaserScan, visual_scan_frame, 标记 + 射线清除)
-           ├─ /visual_obstacle/points  (PointCloud2, base_footprint, 仅标记兜底)
+  ├─ [4] 2D 柱去噪，按平均方位展开张角并覆盖实测射线，取柱内最近距离
+  ├─ [5] 有效命中优先，未命中且空地票数足够时输出 +inf，否则保留 NaN
+  └─ [6] 接入 Nav2 独立图层 visual_obstacle_layer（推荐仅接单源 visual_scan）
+           ├─ /visual_obstacle/scan    (LaserScan, visual_scan_frame, 标记 + 射线清除，Nav2 唯一输入)
+           ├─ /visual_obstacle/points  (PointCloud2, base_footprint, 3D 调试点云，实车可关闭)
            └─ /visual_obstacle/markers (MarkerArray, RViz 扇形检测区可视化，按需发布)
 ```
 
@@ -65,7 +66,7 @@ nav2_visual_obstacle/
 | 话题（默认值） | 类型 | 坐标系 | 说明 |
 | --- | --- | --- | --- |
 | `/visual_obstacle/scan` | `sensor_msgs/msg/LaserScan` | `visual_scan_frame` | 虚拟 2D 激光（供 Nav2 标记 + 射线清除） |
-| `/visual_obstacle/points` | `sensor_msgs/msg/PointCloud2` | `base_footprint` | 去噪后的 3D 障碍物点云（供 Nav2 近距仅标记兜底） |
+| `/visual_obstacle/points` | `sensor_msgs/msg/PointCloud2` | `base_footprint` | 去噪后的 3D 障碍物点云（RViz 调试用，`publish_pointcloud: false` 可关） |
 | `/visual_obstacle/markers` | `visualization_msgs/msg/MarkerArray` | `visual_scan_frame` | 检测扇区上下界与状态文字（仅在有订阅者时生成） |
 
 ### 依赖 TF 链
@@ -109,7 +110,7 @@ ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
 | `min_obstacle_height` | `0.06` m | 最小障碍高度（低于视为地面/地垫忽略） |
 | `max_obstacle_height` | `1.20` m | 最大障碍高度（建议设为整车高度 + 10~15 cm） |
 | `ground_slope_tolerance` | `0.005` | 随距离放宽的地面坡度/俯仰误差补偿（有效下限 = `min_h + slope * d`） |
-| `min_obstacle_distance` / `max_obstacle_distance` | `0.25` / `3.00` m | 水平检测距离范围（相对相机地面投影点） |
+| `min_obstacle_distance` / `max_obstacle_distance` | `0.25` / `6.00` m | 水平检测距离范围（相对相机地面投影点；真机若远距噪点大可收紧至 `2.5~3.5 m`） |
 | `frame_stride` | `1` | 帧采样步长（`1` = 逐帧处理；`2`/`3` = 每 2/3 帧处理 1 帧，按硬件负载调节） |
 | `pixel_stride` | `2` | 像素降采样步长（`2` 表示每 2×2 采 1 点） |
 | `min_points_per_cell` | `4` | 2D 垂直柱内最少障碍像素数（过滤孤立飞点） |
@@ -140,7 +141,7 @@ visual_obstacle_layer:
   enabled: true
   footprint_clearing_enabled: false
   combination_method: 1
-  observation_sources: visual_scan visual_points
+  observation_sources: visual_scan
   visual_scan:
     topic: /visual_obstacle/scan
     sensor_frame: visual_scan_frame
@@ -149,28 +150,16 @@ visual_obstacle_layer:
     marking: true
     inf_is_valid: true
     raytrace_max_range: 6.5
-    raytrace_min_range: 0.15
+    raytrace_min_range: 0.25
     obstacle_max_range: 6.0
     obstacle_min_range: 0.15
     max_obstacle_height: 2.0
     min_obstacle_height: -0.5      # 必须 <= 0，避免误滤 z=0 的虚拟 2D 激光
     observation_persistence: 0.0
     expected_update_rate: 0.0
-  visual_points:
-    topic: /visual_obstacle/points
-    sensor_frame: base_footprint
-    data_type: "PointCloud2"
-    clearing: false
-    marking: true
-    obstacle_max_range: 6.0
-    obstacle_min_range: 0.15
-    max_obstacle_height: 2.0
-    min_obstacle_height: -0.5
-    observation_persistence: 0.0
-    expected_update_rate: 0.0
 ```
 
-### 2. `global_costmap`（近距限幅，防止远距噪声污染全局图）
+### 2. `global_costmap`（与单线激光 6.0 m 对齐；真机远距噪点多时可收紧）
 
 ```yaml
 plugins: ["static_layer", "obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
@@ -180,7 +169,7 @@ visual_obstacle_layer:
   enabled: true
   footprint_clearing_enabled: false
   combination_method: 1
-  observation_sources: visual_scan visual_points
+  observation_sources: visual_scan
   visual_scan:
     topic: /visual_obstacle/scan
     sensor_frame: visual_scan_frame
@@ -188,68 +177,70 @@ visual_obstacle_layer:
     clearing: true
     marking: true
     inf_is_valid: true
-    raytrace_max_range: 3.0        # 相机前方 <= 3.0m 触发动态清除
-    raytrace_min_range: 0.15
-    obstacle_max_range: 2.2        # 相机前方 <= 2.2m 才写入全局图
-    obstacle_min_range: 0.15
-    max_obstacle_height: 2.0
-    min_obstacle_height: -0.5
-    observation_persistence: 0.0
-    expected_update_rate: 0.0
-  visual_points:
-    topic: /visual_obstacle/points
-    sensor_frame: base_footprint
-    data_type: "PointCloud2"
-    clearing: false
-    marking: true
-    obstacle_max_range: 1.2        # 车中心 <= 1.2m（相机前方 ~0.65m）近距盲区兜底
+    raytrace_max_range: 8.0        # 相机前方 <= 8.0m 触发动态清除（与单线激光一致）
+    raytrace_min_range: 0.25
+    obstacle_max_range: 6.0        # 相机前方 <= 6.0m 写入全局图（与单线激光一致）
     obstacle_min_range: 0.15
     max_obstacle_height: 2.0
     min_obstacle_height: -0.5
     observation_persistence: 0.0
     expected_update_rate: 0.0
 ```
+
+## 距离与高度示意图
+
+![视觉检测与 Nav2 距离范围](imgs/Nav2_Distance.png)
+
+![障碍高度与地面过滤](imgs/Nav2_Height.png)
+
+有效障碍高度下限随水平距离增加。按当前配置，1 m 处为 6.5 cm，3 m 处为 7.5 cm，6 m 处为 9 cm。Nav2 视觉层中的同名高度参数作用于投影后的扫描点。
+
 ## 距离参数配置
 
-![机器人视觉感知与 Nav2 距离区间对照图](imgs/Nav2_Distance.png)
+局部和全局视觉层均使用 `visual_scan` 完成标记和清除。`/visual_obstacle/points` 仅用于调试。
 
-### 1. `visual_obstacle_params.yaml`（发送端：8 个距离参数）
+| 处理环节 | 配置范围 | 距离基准 |
+| --- | --- | --- |
+| 原始深度筛选 | 0.20–7.00 m | 相机光轴深度 |
+| 视觉障碍输出 | 0.25–6.00 m | 相机地面投影点的水平距离 |
+| 局部与全局视觉标障 | 0.15–6.00 m | 实际输入从 0.25 m 开始，且受地图边界限制 |
+| 局部视觉射线清除 | 0.25–6.50 m | 相机地面投影点 |
+| 全局视觉射线清除 | 0.25–8.00 m | 相机地面投影点 |
+
+### 1. `visual_obstacle_params.yaml`（发送端：7 个距离参数）
 
 这里所有水平距离均以**车头相机（`visual_scan_frame`）**为起点（对应 [`config/visual_obstacle_params.yaml`](config/visual_obstacle_params.yaml)）：
 
-1. **`min_depth_raw: 0.20`**（相机原始斜距下限）
+1. **`min_depth_raw: 0.20`**（相机原始光轴深度下限）
    - **作用**：滤掉深度相机硬件近距盲区里的乱码像素（`< 0.20 m` 直接丢弃）。
    - **关系**：必须 **`≤ min_obstacle_distance (0.25)`**，否则会抢在检测下限之前把近处点砍掉。
-2. **`max_depth_raw: 4.50`**（相机原始斜距上限）
-   - **作用**：`> 4.50 m` 的像素不再当障碍算，只用于给“空地清除”投票。
-   - **关系**：必须 **`≥ max_obstacle_distance (3.00)`**，否则 3 m 还没到就被提前截断。
+2. **`max_depth_raw: 7.00`**（相机原始光轴深度上限）
+   - **作用**：`> 7.00 m` 的像素不再当障碍算，只用于给“空地清除”投票。
+   - **关系**：必须 **`≥ max_obstacle_distance (6.00)`**，否则 6 m 还没到就被提前截断。
 3. **`min_obstacle_distance: 0.25`**（最小障碍检测水平距离）
    - **作用**：距相机 `< 0.25 m` 的点不标障碍、也不当空地清除。
    - **关系**：与 Nav2 的 `obstacle_min_range (0.15)` **取较大值生效**（`max(0.25, 0.15) = 0.25 m`）。Nav2 故意设更小，把最近距离的控制权完全交给视觉节点。
-4. **`max_obstacle_distance: 3.00`**（最大障碍检测水平距离）
-   - **作用**：决定视觉节点往外发 `/visual_obstacle/scan` 和 `/visual_obstacle/points` 的最远障碍距离；`> 3.00 m` 的有效点转而作为“远景空地证据”。
-   - **关系**：与 Nav2 的 `obstacle_max_range`**取较小值生效**：    
+4. **`max_obstacle_distance: 6.00`**（最大障碍检测水平距离）
+   - **作用**：决定视觉节点往外发 `/visual_obstacle/scan` 和 `/visual_obstacle/points` 的最远障碍距离；`> 6.00 m` 的有效点转而作为“远景空地证据”。
+   - **关系**：与 Nav2 的 `obstacle_max_range` **取较小值生效**：
      - 进 `local_costmap` 时受画纸限制（5×5 窗口只够到 `1.95 m`）；
-     - 进 `global_costmap` 时受全局图 `2.2 m` 截断；
-     - 以后想让全局图标到 `3.5 m`，必须**先改大这个数，再改大全局图的 `obstacle_max_range`**。
-5. **`max_lateral_distance: 2.00`**（左右横向半宽 `|y| ≤ 2.00 m`）
-   - **作用**：在相机前方只保留左右各 `2 m`（总宽 `4 m`）内的障碍，忽略侧边太远的杂物。
-   - **关系**：Nav2 没有单独的横向裁剪参数，它完全在发送端独立生效（比 `local_costmap` 半宽 `2.5 m` 略窄）。
-6. **`near_blind_guard_distance: 0.50`**（近距底边盲区保护距离）
-   - **作用**：障碍距相机 `≤ 0.50 m` 且压到图像底边 15%（或前方无地板）时，`visual_scan` 改发 `NaN` 禁止误擦。
-   - **关系**：与全局图 **`visual_points.obstacle_max_range (1.2 m)`** 强配对——点云以车中心起算，换算到车头相机是 `1.2 - 0.55 = 0.65 m`，**必须大于 `0.50 m`** 才能无缝接棒锁住障碍。
-7. **`scan_range_min: 0.20`**（写进 `LaserScan` 消息头的最小标称量程）
+     - 进 `global_costmap` 时与全局图 `6.0 m` 对齐（真机如远距噪声大，可收紧到 `2.2 ~ 3.5 m`）；
+     - 若想进一步拉远全局标障距离，必须**先改大这个数（及 `max_depth_raw`），再改大全局图的 `obstacle_max_range`**。
+5. **`max_lateral_distance: 4.00`**（左右横向半宽 `|y| ≤ 4.00 m`，总宽 `8.0 m`）
+   - **作用**：在相机前方只保留左右各 `4 m` 内的障碍（刚好覆盖 6 m 远处 ±41° 完整视场）。
+   - **关系**：Nav2 没有单独的横向裁剪参数，它完全在发送端独立生效。
+6. **`scan_range_min: 0.20`**（写进 `LaserScan` 消息头的最小标称量程）
    - **作用**：声明虚拟激光的合法测距下限。没什么作用，在最开始需要大于等于 `min_obstacle_distance` 过滤之后才会进行生成，最开始已经需要大于 `min_obstacle_distance` 了。
    - **关系**：应 `≤ min_obstacle_distance (0.25)`（代码内部也会自动取两者较小值），避免 Nav2 把合法近距射线当无效丢弃。
-8. **`scan_range_max: 10.0`**（写进 `LaserScan` 消息头的最大标称量程）
-   - **作用**：声明虚拟激光最大量程，同时也是 Nav2 处理 `+inf` 清除射线时的终点距离。但本质和min不一样，方便替换inf数据以用来后续清扫障碍层。
-   - **关系**：**必须明显大于 Nav2 里所有的 `obstacle_max_range` 和 `raytrace_max_range`**（目前最大 `6.5 m`），确保 `+inf` 只清扫、绝不在远端画出假弧线障碍。
+7. **`scan_range_max: 10.0`**（写进 `LaserScan` 消息头的最大标称量程）
+   - **作用**：声明虚拟激光最大量程，同时也是 Nav2 处理 `+inf` 清除射线时的终点距离。但本质和 min 不一样，方便替换 inf 数据以用来后续清扫障碍层。
+   - **关系**：**必须明显大于 Nav2 里所有的 `obstacle_max_range` 和 `raytrace_max_range`**（目前最大 `8.0 m`），确保 `+inf` 只清扫、绝不在远端画出假弧线障碍。
 
 ------
 
-### 2. Nav2 配置 `nav2_params.yaml`（接收端：6 组距离参数）
+### 2. Nav2 配置 `nav2_params.yaml`（接收端：5 组距离参数）
 
-对应上面接入示例中的 `local_costmap` 与 `global_costmap`：
+对应上面接入示例中的 `local_costmap` 与 `global_costmap`（采用单源 `visual_scan`，所有视觉测距均统一以车头相机 `visual_scan_frame` 为起点）：
 
 1. **`local_costmap` 的 `width: 5` / `height: 5`**（起点：**车中心 `base_footprint`**）
    - **作用**：局部滚动地图的“画纸大小”（车中心前后左右各 `2.50 m`）。
@@ -257,20 +248,17 @@ visual_obstacle_layer:
 2. **`obstacle_min_range: 0.15`**（`local` 与 `global` 共用）
    - **作用**：Nav2 忽略 `< 0.15 m` 的障碍观测。
    - **关系**：特意设得比发送端 `min_obstacle_distance (0.25)` 更小，相当于全放行，避免两头重复卡死。
-3. **`raytrace_min_range: 0.15`**（`visual_scan` 专属）
-   - **作用**：射线追踪清除从传感器前方 `0.15 m` 处开始往外清白。
-   - **关系**：与 `obstacle_min_range (0.15)` 对齐，小于发送端 `0.25 m`，确保所有曾标过障碍的区域都在清扫起点之内。
+3. **`raytrace_min_range: 0.25`**
+   - 视觉射线从相机地面投影点前方 0.25 m 开始清除，与视觉检测下限一致。
+   - 该设置只限制视觉层的清除起点，无法补回相机未观测到的障碍。
 4. **`local_costmap` 的 `obstacle_max_range: 6.0` 与 `raytrace_max_range: 6.5`**
    - **作用**：局部图视觉层的标障上限和清扫上限。
-   - **关系**：故意设得**远大于**发送端 `3.0 m` 和画纸前沿 `1.95 m`，目的就是“局部图图层不卡脖子”；且 `6.5 > 6.0` 保证窗口内标过的红点一定能被扫干净。
-5. **`global_costmap` 的 `visual_scan.obstacle_max_range: 2.2` 与 `raytrace_max_range: 3.0`**（起点：**车头相机 `visual_scan_frame`**）
-   - **作用**：全局图里真正起二次限幅作用的开关。
-   - **关系**：    
-     - **`2.2 < 发送端 3.0`**：从节点发来的 3 m 数据中，只把近处更准的 `2.2 m` 写进全局图，防止远处噪点污染全局路线；
-     - **`清扫 3.0 > 标障 2.2`**：清扫半径比标障多出 `0.8 m`（刚好对齐发送端 `3.0 m`），保证小车就算略微后退，之前标在 `2.2 m` 的旧障碍也能被清干净，不留残影。
-6. **`global_costmap` 的 `visual_points.obstacle_max_range: 1.2`**（起点：**车中心 `base_footprint`**）
-   - **作用**：全局图只标不清的点云兜底半径。
-   - **关系**：换算到车头相机 = `1.2 - 0.55 = 0.65 m`，与发送端 `near_blind_guard_distance (0.50 m)` 形成 `15 cm` 重叠，既兜住底边盲区，又不把 `> 0.65 m`、自身不带清除功能的点云重复标进全局图里。
+   - **关系**：远大于局部画纸前沿（`1.95 m`），目的就是“局部图图层不卡脖子”；且 `6.5 > 6.0` 保证窗口内标过的红点一定能被扫干净。
+5. **`global_costmap` 的 `visual_scan.obstacle_max_range: 6.0` 与 `raytrace_max_range: 8.0`**（起点：**车头相机 `visual_scan_frame`**）
+   - **作用**：与原版单线激光全局距离（`6.0 m` 标障 / `8.0 m` 清扫）保持一致，提前规划绕路。
+   - **关系**：
+     - **`6.0` 对齐发送端 `6.0`**：节点发出的 6 m 内低矮障碍全部同步写入全局图；若实车 4~6 m 远处深度噪点明显，可同步把发送端 `max_obstacle_distance` 与此处收紧到 `2.2 ~ 3.5 m`；
+     - **`清扫 8.0 > 标障 6.0`**：清扫半径比标障多出 `2.0 m`（且 `< scan_range_max = 10.0 m`），保证小车就算略微后退，之前标在远处的旧障碍也能被清干净，不留残影。
 
 
 ## 实车部署检查清单

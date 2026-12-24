@@ -70,13 +70,13 @@ depth_obstacle_node:
     # -------------------- 距离与视场限制参数（单位：米 / 度）--------------------
     # 最小检测水平距离（相对相机地面投影点，过滤过近盲区/车头边缘）
     min_obstacle_distance: 0.25
-    # 最大检测水平距离（深度相机越远误差越大，室内推荐 2.5~3.5 m）
-    max_obstacle_distance: 3.00
-    # 原始相机光轴深度范围过滤（过滤深度相机硬件有效量程外的数据）
+    # 最大检测水平距离（与单线激光全局 6.0 m 对齐；真机若 4~6 m 远处深度噪点较大可热调回 2.5~3.5 m）
+    max_obstacle_distance: 6.00
+    # 原始相机光轴深度范围过滤（过滤深度相机硬件有效量程外的数据，需 >= max_obstacle_distance）
     min_depth_raw: 0.20
-    max_depth_raw: 4.50
-    # 横向最大检测范围 |y|（限制左右过宽的无关物体）
-    max_lateral_distance: 2.00
+    max_depth_raw: 7.00
+    # 横向最大检测范围 |y|（单侧半宽，6 m 处 ±41° 视场边缘约 ±3.94 m，设 4.00 m 覆盖完整视场）
+    max_lateral_distance: 4.00
     # 是否手动裁剪水平视场角（false 时自动按 CameraInfo 水平视场生成）
     use_custom_fov: false
     fov_min_angle_deg: -43.0
@@ -99,24 +99,20 @@ depth_obstacle_node:
     # 单条扫描射线内确认“前方为空地”所需的最少地面/远处像素数（防止黑区/反光误清障碍）
     min_ground_points_per_beam: 3
 
-    # -------------------- 虚拟 2D Laseglobal_costmap 实际标红 0.25│ 发送端：输出障碍 0.25 ~ 3.00 m  ~ 2.20 m   │rScan 输出参数（接入 Nav2 Costmap）--------------------
+    # -------------------- 虚拟 2D LaserScan 输出参数（接入 Nav2 Costmap）--------------------
     # 虚拟激光角分辨率（度）
     scan_angle_increment_deg: 0.75
-    scan_range_min: 0.20
+    scan_range_min: 0.20 # 代码里也会自动取 min(scan_range_min, min_obstacle_distance)
     # 需明显大于 Nav2 visual_obstacle_layer 的 obstacle_max_range 和 raytrace_max_range，
     # 以便 +inf 射线仅清除空地、绝不产生远端假障碍弧线
     scan_range_max: 10.0
     # 是否对已确认无障碍的射线发布 +inf 以清除移走的动态障碍
     clear_free_space: true
-    # 近距底部盲区保护：当障碍物距离相机 <= near_blind_guard_distance，
-    # 且落入图像最底部 near_blind_bottom_ratio（默认 15%）区域或前方已看不到地面时，
-    # 将该射线置为 NaN 抑制清扫，改由 visual_points（只标不清）防止误擦除紧贴车头的低矮障碍物
-    near_blind_guard_distance: 0.50
-    near_blind_bottom_ratio: 0.15
 
     # -------------------- 深度单位与可视化 --------------------
     # 16UC1 深度缩放因子（毫米 -> 米 = 0.001）；32FC1 自动按米处理
     depth_unit_scale: 0.001
+    # 是否在有订阅者时生成并发布 /visual_obstacle/points 3D 调试点云（Nav2 单源 visual_scan 方案不依赖它；实车可设为 false 省算力）
     publish_pointcloud: true
     publish_markers: true
     tf_lookup_timeout_sec: 0.05

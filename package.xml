@@ -5,7 +5,7 @@
   <version>0.1.0</version>
   <description>
     Depth-camera-based low-ground and 3D obstacle detection node with parameterized height,
-    distance, FOV, 2D-column voxel denoising, near-blind-zone raytrace guard, decoupled camera
+    distance, FOV, 2D-column voxel denoising, continuous voxel angular projection, decoupled camera
     extrinsic TF, and live parameter hot-tuning for Nav2 costmap integration.
     Compatible with ROS 2 Humble (Orange Pi + Orbbec Gemini 336L) and ROS 2 Jazzy (Gazebo).
   </description>

@@ -7,12 +7,13 @@
 // ============================================================================
 // MoveBot 视觉避障核心节点（depth_obstacle_node）
 // 功能：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
-//      进行高度/距离/横向过滤、2D 柱体素去噪与近距盲区防误擦保护，
+//      进行高度/距离/横向过滤、2D 柱体素去噪与空地投票，
 //      输出虚拟 2D 激光（/visual_obstacle/scan）、3D 点云（/visual_obstacle/points）
 //      以及 RViz 检测区域可视化标记（/visual_obstacle/markers）。
 // ============================================================================
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -42,7 +43,24 @@
 
 namespace nav2_visual_obstacle
 {
-// 手搓点云哈希函数
+// 仅对通过密度过滤的柱输出距离，保留柱内实际覆盖的全部射线。
+struct Column
+{
+  int count{0};
+  int first{std::numeric_limits<int>::max()};
+  int last{-1};
+  double nearest{std::numeric_limits<double>::infinity()};
+  double bearing_sum{0.0};
+};
+
+struct Ray
+{
+  double dx, dy, dz;  // 单位光轴深度对应的地面参考系位移
+  double lateral, horizontal, bearing;
+  int beam;
+  bool allow_inf;
+};
+
 // 2D 地面网格柱键（按水平坐标 ix, iy 归类，用于整柱密度去噪）
 struct ColKey
 {
@@ -125,10 +143,10 @@ struct Params
 
   // 距离与视场角过滤参数（水平距离相对相机地面投影点）
   double min_obstacle_distance{0.25};                   // 最小检测水平距离（m）
-  double max_obstacle_distance{3.00};                   // 最大检测水平距离（m）
+  double max_obstacle_distance{6.00};                   // 最大检测水平距离（m）
   double min_depth_raw{0.20};                           // 相机原始光轴深度下限（m）
-  double max_depth_raw{4.50};                           // 相机原始光轴深度上限（m）
-  double max_lateral_distance{2.00};                    // 横向检测半宽上限 |y|（m）
+  double max_depth_raw{7.00};                           // 相机原始光轴深度上限（m）
+  double max_lateral_distance{4.00};                    // 横向检测半宽上限 |y|（m）
   bool use_custom_fov{false};                           // 是否手动指定水平视场角（false 则按内参自动计算）
   double fov_min_angle_deg{-43.0};                      // 自定义视场右边界角（度）
   double fov_max_angle_deg{43.0};                       // 自定义视场左边界角（度）
@@ -149,10 +167,6 @@ struct Params
   double scan_range_min{0.20};                          // LaserScan 消息声明的最小测距（m）
   double scan_range_max{10.0};                          // LaserScan 消息声明的最大测距（m，需大于清除半径）
   bool clear_free_space{true};                          // 是否对已确认空地射线发 +inf 触发 Nav2 动态清除
-  // 近距底边盲区保护：防止障碍物贴近车头并压到图像底部时被射线追踪误擦除
-  double near_blind_guard_distance{0.50};               // 触发底边盲区保护的距离阈值（m）
-  double near_blind_bottom_ratio{0.15};                 // 判定为“压到图像底边”的底部高度占比
-
   // 深度单位缩放、调试话题与 TF 超时参数
   double depth_unit_scale{0.001};                       // 16UC1 深度缩放因子（毫米转米为 0.001）
   bool publish_pointcloud{true};                        // 是否发布 /visual_obstacle/points 点云
@@ -291,10 +305,6 @@ private:
       "scan_range_max", params_.scan_range_max);
     params_.clear_free_space = this->declare_parameter<bool>(
       "clear_free_space", params_.clear_free_space);
-    params_.near_blind_guard_distance = this->declare_parameter<double>(
-      "near_blind_guard_distance", params_.near_blind_guard_distance);
-    params_.near_blind_bottom_ratio = this->declare_parameter<double>(
-      "near_blind_bottom_ratio", params_.near_blind_bottom_ratio);
 
     params_.depth_unit_scale = this->declare_parameter<double>(
       "depth_unit_scale", params_.depth_unit_scale);
@@ -375,10 +385,6 @@ private:
         next.scan_range_max = p.as_double();
       } else if (name == "clear_free_space") {
         next.clear_free_space = p.as_bool();
-      } else if (name == "near_blind_guard_distance") {
-        next.near_blind_guard_distance = p.as_double();
-      } else if (name == "near_blind_bottom_ratio") {
-        next.near_blind_bottom_ratio = p.as_double();
       } else if (name == "depth_unit_scale") {
         next.depth_unit_scale = p.as_double();
       } else if (name == "publish_pointcloud") {
@@ -431,13 +437,6 @@ private:
     {
       result.successful = false;
       result.reason = "ROI ratios must satisfy 0 <= start < end <= 1";
-      return result;
-    }
-    if (next.near_blind_guard_distance < 0.0 ||
-      next.near_blind_bottom_ratio < 0.0 || next.near_blind_bottom_ratio > 0.5)
-    {
-      result.successful = false;
-      result.reason = "near_blind_guard_distance>=0 and near_blind_bottom_ratio in [0.0, 0.5] required";
       return result;
     }
     if (next.scan_angle_increment_deg <= 0.05 || next.scan_angle_increment_deg > 10.0) {
@@ -699,17 +698,9 @@ private:
 
     // [3/6] 准备虚拟 LaserScan 角度网格并复用帧缓存（避免高频重复堆分配）
     clear_votes_.assign(static_cast<size_t>(num_beams), 0);
-    obs_at_bottom_.assign(static_cast<size_t>(num_beams), 0);
-    min_floor_dist_.assign(
-      static_cast<size_t>(num_beams), std::numeric_limits<double>::infinity());
+    const bool need_cloud = cfg.publish_pointcloud && cloud_pub_->get_subscription_count() > 0;
+    columns_.clear();
     voxels_.clear();
-    col_counts_.clear();
-    if (voxels_.bucket_count() < 4096) {
-      voxels_.reserve(4096);
-    }
-    if (col_counts_.bucket_count() < 2048) {
-      col_counts_.reserve(2048);
-    }
 
     const uint32_t u_start = static_cast<uint32_t>(
       std::clamp(cfg.roi_left_ratio, 0.0, 1.0) * msg->width);
@@ -719,22 +710,53 @@ private:
       std::clamp(cfg.roi_top_ratio, 0.0, 1.0) * msg->height);
     const uint32_t v_end = static_cast<uint32_t>(
       std::clamp(cfg.roi_bottom_ratio, 0.0, 1.0) * msg->height);
-    const uint32_t bottom_guard_v = v_end - static_cast<uint32_t>(
-      std::clamp(cfg.near_blind_bottom_ratio, 0.0, 0.5) * (v_end > v_start ? (v_end - v_start) : 0));
     const uint32_t stride = static_cast<uint32_t>(std::max(1, cfg.pixel_stride));
     const double inv_voxel = 1.0 / cfg.voxel_size;
 
     const uint8_t * data_ptr = msg->data.data();
     const size_t row_step = msg->step;
 
-    // [4/6] 遍历 ROI 像素：深度解码 -> 反投影到地面系 -> 高度/距离过滤 -> 体素累积与空地投票
-    for (uint32_t v = v_start; v < v_end; v += stride) {
-      const double norm_y = (static_cast<double>(v) - scy) * inv_fy;
-      const uint8_t * row_ptr = data_ptr + static_cast<size_t>(v) * row_step;
+    // 投影方向只依赖采样位置、相机内参、旋转和扫描角网格。平移每帧单独应用。
+    const std::array<double, 22> geometry{
+      inv_fx, inv_fy, scx, scy, r00, r01, r02, r10, r11, r12, r20, r21, r22,
+      angle_min, inv_angle_inc, double(num_beams), double(u_start), double(u_end),
+      double(v_start), double(v_end), double(stride), angle_max};
+    if (geometry != geometry_) {
+      rays_.clear();
+      const auto samples = [stride](size_t start, size_t end) -> size_t {
+          return end > start ? 1 + (end - start - 1) / stride : 0;
+        };
+      rays_.reserve(samples(u_start, u_end) * samples(v_start, v_end));
+      for (uint32_t v = v_start; v < v_end; v += stride) {
+        const double ny = (v - scy) * inv_fy;
+        for (uint32_t u = u_start; u < u_end; u += stride) {
+          const double nx = (u - scx) * inv_fx;
+          const double dx = r00 * nx + r01 * ny + r02;
+          const double dy = r10 * nx + r11 * ny + r12;
+          const double dz = r20 * nx + r21 * ny + r22;
+          const double xs = cos_yaw * dx + sin_yaw * dy;
+          const double ys = -sin_yaw * dx + cos_yaw * dy;
+          const double bearing = std::atan2(ys, xs);
+          const double idx = std::floor((bearing - angle_min) * inv_angle_inc);
+          const int beam = xs > 0 && idx >= 0 && idx < num_beams ? static_cast<int>(idx) : -1;
+          rays_.push_back({dx, dy, dz, ys, std::hypot(xs, ys), bearing, beam,
+            xs > 1e-3 && dz <= 0.15});
+        }
+      }
+      geometry_ = geometry;
+    }
 
+    // [4/6] 深度解码、障碍柱统计与空地投票。
+    size_t sample = 0;
+    for (uint32_t v = v_start; v < v_end; v += stride) {
+      const uint8_t * row_ptr = data_ptr + static_cast<size_t>(v) * row_step;
       for (uint32_t u = u_start; u < u_end; u += stride) {
+        const auto & ray = rays_[sample++];
+        const int b = ray.beam;
+        if (b < 0) {
+          continue;
+        }
         double depth_m = 0.0;
-        bool is_pos_inf = false;
 
         if (is_16u) {
           uint16_t raw = 0;
@@ -746,126 +768,63 @@ private:
         } else {
           float raw = 0.0f;
           std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(float), sizeof(float));
-          if (std::isnan(raw) || raw <= 0.0f) {
+          if (!(raw > 0.0f)) {  // 同时剔除 NaN、零和负值
             continue;
           }
           if (std::isinf(raw)) {
-            if (raw > 0.0f) {
-              is_pos_inf = true;
-            } else {
-              continue;
+            if (cfg.clear_free_space && ray.allow_inf) {
+              ++clear_votes_[b];
             }
-          } else {
-            depth_m = static_cast<double>(raw);
+            continue;
           }
-        }
-
-        const double norm_x = (static_cast<double>(u) - scx) * inv_fx;
-
-        // 处理 +inf 远距开阔射线（Gazebo 深度相机中常见，用于确认空地清除历史障碍）
-        if (is_pos_inf) {
-          if (cfg.clear_free_space) {
-            const double dx_b = r00 * norm_x + r01 * norm_y + r02;
-            const double dy_b = r10 * norm_x + r11 * norm_y + r12;
-            const double dz_b = r20 * norm_x + r21 * norm_y + r22;
-            // 仅计入近似水平或向下的开阔射线，排除朝向天空/天花板的射线
-            if (dz_b <= 0.15) {
-              const double xs = cos_yaw * dx_b + sin_yaw * dy_b;
-              const double ys = -sin_yaw * dx_b + cos_yaw * dy_b;
-              if (xs > 1e-3) {
-                const double bearing = std::atan2(ys, xs);
-                const int b = static_cast<int>(std::floor((bearing - angle_min) * inv_angle_inc));
-                if (b >= 0 && b < num_beams) {
-                  clear_votes_[static_cast<size_t>(b)]++;
-                }
-              }
-            }
-          }
-          continue;
+          depth_m = raw;
         }
 
         if (depth_m < cfg.min_depth_raw) {
           continue;
         }
-
-        // 将相机光学坐标系 3D 点变换到地面参考系 target_frame（base_footprint）
-        const double x_opt = norm_x * depth_m;
-        const double y_opt = norm_y * depth_m;
-        const double z_opt = depth_m;
-
-        const double dx_base = r00 * x_opt + r01 * y_opt + r02 * z_opt;
-        const double dy_base = r10 * x_opt + r11 * y_opt + r12 * z_opt;
-        const double z_base = r20 * x_opt + r21 * y_opt + r22 * z_opt + tz;
-        const double x_base = dx_base + tx;
-        const double y_base = dy_base + ty;
-
-        // 转换到相机地面水平投影坐标系（visual_scan_frame）
-        const double x_scan = cos_yaw * dx_base + sin_yaw * dy_base;
-        const double y_scan = -sin_yaw * dx_base + cos_yaw * dy_base;
-        if (x_scan <= 0.0) {
+        const double z = ray.dz * depth_m + tz;
+        // 所有有限深度（含超量程远景）都必须先通过高度边界检查。
+        if (z < cfg.min_ground_height || z > cfg.max_obstacle_height) {
           continue;
         }
-
-        const double horiz_dist = std::hypot(x_scan, y_scan);
-        const double bearing = std::atan2(y_scan, x_scan);
-        const int beam_idx = static_cast<int>(std::floor((bearing - angle_min) * inv_angle_inc));
-        if (beam_idx < 0 || beam_idx >= num_beams) {
-          continue;
-        }
-
-        // 超过原始最大测距的远景点：只要高度在上限内，同样可作为前方空地的清除证据
-        if (depth_m > cfg.max_depth_raw) {
-          if (cfg.clear_free_space && z_base <= cfg.max_obstacle_height) {
-            clear_votes_[static_cast<size_t>(beam_idx)]++;
+        const double dist = ray.horizontal * depth_m;
+        const bool far = depth_m > cfg.max_depth_raw || dist > cfg.max_obstacle_distance;
+        const bool floor = z < cfg.min_obstacle_height + cfg.ground_slope_tolerance * dist &&
+          dist >= cfg.min_obstacle_distance;
+        if (far || floor) {
+          if (cfg.clear_free_space) {
+            ++clear_votes_[b];
           }
           continue;
         }
-
-        const double effective_min_h =
-          cfg.min_obstacle_height + cfg.ground_slope_tolerance * horiz_dist;
-
-        const bool in_height = (z_base >= effective_min_h && z_base <= cfg.max_obstacle_height);
-        const bool in_dist =
-          (horiz_dist >= cfg.min_obstacle_distance && horiz_dist <= cfg.max_obstacle_distance);
-        const bool in_lat = (std::abs(y_scan) <= cfg.max_lateral_distance);
-
-        if (in_height && in_dist && in_lat) {
-          if (v >= bottom_guard_v) {
-            obs_at_bottom_[static_cast<size_t>(beam_idx)] = 1;
-          }
-          const int32_t ix = static_cast<int32_t>(std::floor(x_base * inv_voxel));
-          const int32_t iy = static_cast<int32_t>(std::floor(y_base * inv_voxel));
-          const int32_t iz = static_cast<int32_t>(std::floor(z_base * inv_voxel));
-          VoxelKey key{ix, iy, iz};
-          auto & acc = voxels_[key];
-          acc.sum_x += x_base;
-          acc.sum_y += y_base;
-          acc.sum_z += z_base;
-          acc.count += 1;
-          col_counts_[ColKey{ix, iy}] += 1;
-        } else if (cfg.clear_free_space) {
-          // 确认前方为空地的两种有效证据：
-          // (1) 在有效检测距离内拍到了地面点；或
-          // (2) 拍到了超出 max_obstacle_distance 且不在高空的远景点
-          const bool is_floor_clear =
-            (z_base < effective_min_h && z_base >= cfg.min_ground_height &&
-            horiz_dist >= cfg.min_obstacle_distance);
-          const bool is_far_clear =
-            (horiz_dist > cfg.max_obstacle_distance && z_base <= cfg.max_obstacle_height);
-          if (is_floor_clear) {
-            clear_votes_[static_cast<size_t>(beam_idx)]++;
-            double & mfd = min_floor_dist_[static_cast<size_t>(beam_idx)];
-            if (horiz_dist < mfd) {
-              mfd = horiz_dist;
-            }
-          } else if (is_far_clear) {
-            clear_votes_[static_cast<size_t>(beam_idx)]++;
-          }
+        if (dist < cfg.min_obstacle_distance ||
+          std::abs(ray.lateral * depth_m) > cfg.max_lateral_distance)
+        {
+          continue;
+        }
+        const double x = ray.dx * depth_m + tx;
+        const double y = ray.dy * depth_m + ty;
+        const auto ix = static_cast<int32_t>(std::floor(x * inv_voxel));
+        const auto iy = static_cast<int32_t>(std::floor(y * inv_voxel));
+        auto & col = columns_[ColKey{ix, iy}];
+        ++col.count;
+        col.first = std::min(col.first, b);
+        col.last = std::max(col.last, b);
+        col.nearest = std::min(col.nearest, dist);
+        col.bearing_sum += ray.bearing;
+        if (need_cloud) {
+          const auto iz = static_cast<int32_t>(std::floor(z * inv_voxel));
+          auto & acc = voxels_[VoxelKey{ix, iy, iz}];
+          acc.sum_x += x;
+          acc.sum_y += y;
+          acc.sum_z += z;
+          ++acc.count;
         }
       }
     }
 
-    // [5/6] 2D 垂直柱体素去噪，生成去噪后的障碍点云与虚拟 2D LaserScan 距离数组
+    // [5/6] 按柱去噪，取最近点，扩展物理张角并覆盖实测射线。
     const float kNan = std::numeric_limits<float>::quiet_NaN();
     const float kInf = std::numeric_limits<float>::infinity();
 
@@ -883,79 +842,56 @@ private:
       std::max(cfg.scan_range_max, cfg.max_obstacle_distance + 2.0));
     scan_msg.ranges.assign(static_cast<size_t>(num_beams), kNan);
 
-    cloud_xyz_.clear();
-    if (cfg.publish_pointcloud) {
-      cloud_xyz_.reserve(voxels_.size() * 3);
-    }
-
-    size_t obstacle_voxel_count = 0;
-    for (const auto & kv : voxels_) {
-      const auto & key = kv.first;
-      const auto & acc = kv.second;
-      // 按整根 2D 地面垂直柱 (ix, iy) 统计点数，避免 8~11 cm 矮路沿在 2~3 m 远处
-      // 被沿 Z 轴切碎到多个体素而漏检，同时仍能干净滤除孤立飞点噪点
-      auto col_it = col_counts_.find(ColKey{key.ix, key.iy});
-      if (col_it == col_counts_.end() || col_it->second < cfg.min_points_per_cell) {
+    size_t obstacle_columns = 0;
+    for (const auto & entry : columns_) {
+      const auto & col = entry.second;
+      if (col.count < cfg.min_points_per_cell) {
         continue;
       }
-      obstacle_voxel_count++;
-      const double inv_n = 1.0 / static_cast<double>(acc.count);
-      const double px = acc.sum_x * inv_n;
-      const double py = acc.sum_y * inv_n;
-      const double pz = acc.sum_z * inv_n;
-
-      if (cfg.publish_pointcloud) {
-        cloud_xyz_.push_back(static_cast<float>(px));
-        cloud_xyz_.push_back(static_cast<float>(py));
-        cloud_xyz_.push_back(static_cast<float>(pz));
-      }
-
-      const double dx = px - tx;
-      const double dy = py - ty;
-      const double xs = cos_yaw * dx + sin_yaw * dy;
-      const double ys = -sin_yaw * dx + cos_yaw * dy;
-      if (xs <= 0.0) {
-        continue;
-      }
-      const double dist = std::hypot(xs, ys);
-      const double bearing = std::atan2(ys, xs);
-      const int b = static_cast<int>(std::floor((bearing - angle_min) * inv_angle_inc));
-      if (b >= 0 && b < num_beams) {
-        const float r = static_cast<float>(dist);
-        float & cur = scan_msg.ranges[static_cast<size_t>(b)];
-        if (std::isnan(cur) || r < cur) {
-          cur = r;
+      ++obstacle_columns;
+      const double center = col.bearing_sum / col.count;
+      const double half = std::atan2(0.65 * cfg.voxel_size, col.nearest);
+      const int first = static_cast<int>(std::floor((center - half - angle_min) * inv_angle_inc));
+      const int last = static_cast<int>(std::floor((center + half - angle_min) * inv_angle_inc));
+      const int lo = std::max(0, std::min(first, col.first));
+      const int hi = std::min(num_beams - 1, std::max(last, col.last));
+      for (int b = lo; b <= hi; ++b) {
+        float & cur = scan_msg.ranges[b];
+        if (std::isnan(cur) || col.nearest < cur) {
+          cur = static_cast<float>(col.nearest);
         }
       }
     }
 
-    // [6/6] 近距底边盲区防误擦保护与话题发布：
-    // 当障碍物贴近车头（<= near_blind_guard_distance）且被图像底边裁切或前方已看不到地面时，
-    // 将该射线的 scan 置为 NaN（禁止射线追踪清除），改由仅标记不清除的 /visual_obstacle/points 兜底锁住障碍
-    for (int b = 0; b < num_beams; ++b) {
-      float & cur = scan_msg.ranges[static_cast<size_t>(b)];
-      if (std::isfinite(cur)) {
-        if (cur <= cfg.near_blind_guard_distance &&
-          (obs_at_bottom_[static_cast<size_t>(b)] != 0 ||
-          min_floor_dist_[static_cast<size_t>(b)] >= cur))
+    // [6/6] 保留有效命中，仅在空地票数足够时将未知射线改为 +inf。
+    if (cfg.clear_free_space) {
+      for (int b = 0; b < num_beams; ++b) {
+        if (std::isnan(scan_msg.ranges[b]) &&
+          clear_votes_[b] >= cfg.min_ground_points_per_beam)
         {
-          cur = kNan;
+          scan_msg.ranges[b] = kInf;
         }
-      } else if (cfg.clear_free_space &&
-        clear_votes_[static_cast<size_t>(b)] >= cfg.min_ground_points_per_beam)
-      {
-        cur = kInf;
       }
     }
-
     scan_pub_->publish(scan_msg);
 
-    if (cfg.publish_pointcloud) {
+    if (need_cloud) {
+      cloud_xyz_.clear();
+      cloud_xyz_.reserve(voxels_.size() * 3);
+      for (const auto & [key, acc] : voxels_) {
+        if (columns_.at(ColKey{key.ix, key.iy}).count < cfg.min_points_per_cell) {
+          continue;
+        }
+        const double inv_n = 1.0 / acc.count;
+        cloud_xyz_.push_back(static_cast<float>(acc.sum_x * inv_n));
+        cloud_xyz_.push_back(static_cast<float>(acc.sum_y * inv_n));
+        cloud_xyz_.push_back(static_cast<float>(acc.sum_z * inv_n));
+      }
       publishPointCloud(msg->header.stamp, cfg.target_frame, cloud_xyz_);
     }
 
     if (cfg.publish_markers && marker_pub_->get_subscription_count() > 0) {
-      publishRoiMarkers(msg->header.stamp, cfg, angle_min, angle_max, obstacle_voxel_count);
+      publishRoiMarkers(msg->header.stamp, cfg, angle_min, angle_max, obstacle_columns);
     }
   }
 
@@ -998,7 +934,7 @@ private:
     const Params & cfg,
     double angle_min,
     double angle_max,
-    size_t obstacle_voxels)
+    size_t obstacle_columns)
   {
     visualization_msgs::msg::MarkerArray arr;
 
@@ -1043,7 +979,7 @@ private:
     arr.markers.push_back(makeArc(0, cfg.min_obstacle_height, 0.1f, 0.9f, 0.3f));
     arr.markers.push_back(makeArc(1, cfg.max_obstacle_height, 0.2f, 0.6f, 1.0f));
 
-    // 2. 绘制检测范围与当前体素数量的状态文字标记
+    // 2. 绘制检测范围与当前有效柱数量的状态文字标记
     visualization_msgs::msg::Marker text;
     text.header.stamp = stamp;
     text.header.frame_id = cfg.scan_frame;
@@ -1062,10 +998,10 @@ private:
     char buf[192];
     std::snprintf(
       buf, sizeof(buf),
-      "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Voxels=%zu",
+      "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu",
       cfg.min_obstacle_height, cfg.max_obstacle_height,
       cfg.min_obstacle_distance, cfg.max_obstacle_distance,
-      obstacle_voxels);
+      obstacle_columns);
     text.text = buf;
     arr.markers.push_back(text);
 
@@ -1094,10 +1030,10 @@ private:
 
   // 复用的单帧处理缓存（减少高频回调下的堆内存分配开销）
   std::vector<int> clear_votes_;
-  std::vector<uint8_t> obs_at_bottom_;
-  std::vector<double> min_floor_dist_;
+  std::array<double, 22> geometry_{};
+  std::vector<Ray> rays_;
   std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash> voxels_;
-  std::unordered_map<ColKey, int, ColKeyHash> col_counts_;
+  std::unordered_map<ColKey, Column, ColKeyHash> columns_;
   std::vector<float> cloud_xyz_;
 
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
