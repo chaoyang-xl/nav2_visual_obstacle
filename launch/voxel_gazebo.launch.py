@@ -17,14 +17,18 @@ def _start(context):
     cfg = Path(get_package_share_directory('nav2_visual_obstacle')) / 'config'
     nav = yaml.safe_load((sim / 'config/nav2_params_sim.yaml').read_text())
     vision = yaml.safe_load((cfg / 'visual_obstacle_params.yaml').read_text())
-    filename = 'voxel_layer_humble.yaml' if os.getenv('ROS_DISTRO') == 'humble' else 'voxel_layer.yaml'
-    overlay = yaml.safe_load((cfg / filename).read_text())
+    overlay = yaml.safe_load((cfg / 'voxel_layer.yaml').read_text())
     camera = vision['depth_obstacle_node']['ros__parameters']
     camera.update(voxel_mode=True, pixel_stride=int(LaunchConfiguration('pixel_stride').perform(context)))
     for name in ('local_costmap', 'global_costmap'):
         params = nav[name][name]['ros__parameters']
         layer = overlay[name][name]['ros__parameters']['visual_obstacle_layer']
         layer['visual_cloud']['topic'] = camera['output_points_topic']
+        # Humble only applies the minimum height at the observation source.
+        if os.getenv('ROS_DISTRO') == 'humble' and 'min_obstacle_height' in layer:
+            cloud = layer['visual_cloud']
+            cloud['min_obstacle_height'] = max(
+                cloud['min_obstacle_height'], layer.pop('min_obstacle_height'))
         # Preserve the host's existing plugins and their order.
         plugins = params['plugins']
         if 'visual_obstacle_layer' in plugins:

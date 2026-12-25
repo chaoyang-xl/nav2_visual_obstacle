@@ -1,6 +1,6 @@
 # nav2_visual_obstacle | 单点云采集参数
 # 由 nav2_visual_obstacle.launch.py 启动。标障、清除与高度范围在 Nav2 的
-# local_costmap 和 global_costmap 中配置，参见同目录 voxel_layer*.yaml。
+# local_costmap 和 global_costmap 中配置，参见同目录 voxel_layer.yaml。
 depth_obstacle_node:
   ros__parameters:
     # -------------------- 话题与订阅 QoS --------------------

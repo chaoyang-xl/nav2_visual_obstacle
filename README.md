@@ -18,8 +18,7 @@ nav2_visual_obstacle/
 ├── package.xml
 ├── config/
 │   ├── visual_obstacle_params.yaml     # 深度节点参数
-│   ├── voxel_layer.yaml                # Jazzy 代价地图合并示例
-│   └── voxel_layer_humble.yaml         # Humble 代价地图合并示例
+│   └── voxel_layer.yaml                # Nav2 局部和全局视觉层接入示例
 ├── imgs/
 │   ├── Nav2_Distance.png
 │   └── Nav2_Height.png
@@ -102,20 +101,18 @@ ros2 param set /depth_obstacle_node frame_stride 2
 
 ## 接入 Nav2 代价地图配置示例
 
-先用 `echo "$ROS_DISTRO"` 确认目标系统。按版本选择 [Jazzy 配置](config/voxel_layer.yaml) 或 [Humble 配置](config/voxel_layer_humble.yaml)。两份文件均包含局部与全局的完整参数路径，供合并到原工程的 `nav2_params.yaml`，不能替换整份导航配置。
+将 [voxel_layer.yaml](config/voxel_layer.yaml) 中的局部和全局视觉层合并到原工程的 `nav2_params.yaml`，保留原有导航配置。
 
 1. 在两张地图各自的 `ros__parameters` 下编辑已有的 `plugins`，把 `visual_obstacle_layer` 插入 `inflation_layer` 之前。保留其他插件及其顺序，不要再添加第二个 `plugins` 键。
 2. 在 `obstacle_layer` 同级添加下方的 `visual_obstacle_layer`。从 main 升级时直接替换旧视觉层整段，移除旧 `visual_scan` 子项。保留原来的雷达 `scan`、地图坐标系、footprint 和控制器。
 3. 确认两处 `visual_cloud.topic` 与节点的 `output_points_topic` 相同。重启 Nav2 后，按文末清单核验。
 
-**版本差异**：上游 [Humble VoxelLayer](https://github.com/ros-navigation/navigation2/blob/humble/nav2_costmap_2d/plugins/voxel_layer.cpp#L176-L202) 没有 [Jazzy 的图层标记高度下限判断](https://github.com/ros-navigation/navigation2/blob/jazzy/nav2_costmap_2d/plugins/voxel_layer.cpp#L184-L192)。Humble 单源配置在观测源就排除低于 6 cm 的点，避免地面标障，但这些点也无法清除。Jazzy 可在观测源保留地面，再由图层限制标记高度。
+**Humble 手动接入**时，两张地图都要将 `visual_cloud.min_obstacle_height` 从 `-0.05` 改为 `0.06`，并移除图层外层的 `min_obstacle_height`。上游 [Humble](https://github.com/ros-navigation/navigation2/blob/humble/nav2_costmap_2d/plugins/voxel_layer.cpp#L176-L202) 缺少 [Jazzy 的图层标记高度下限判断](https://github.com/ros-navigation/navigation2/blob/jazzy/nav2_costmap_2d/plugins/voxel_layer.cpp#L184-L192)，因此低于 6 cm 的点也不参与清除。Jazzy 直接使用下方配置。包内 `voxel_gazebo.launch.py` 自动处理此差异。
 
 ### 1. `local_costmap`
 
 合并位置为 `local_costmap.local_costmap.ros__parameters`。以下片段以该层级为起点。
 
-#### Humble（香橙派）
-
 ```yaml
 plugins: ["obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
 visual_obstacle_layer:
@@ -129,6 +126,7 @@ visual_obstacle_layer:
   mark_threshold: 0
   unknown_threshold: 15
   publish_voxel_map: false
+  min_obstacle_height: 0.06  # 图层标障下限（m），Humble 移除此行
   max_obstacle_height: 1.20
   observation_sources: visual_cloud
   visual_cloud:
@@ -142,41 +140,7 @@ visual_obstacle_layer:
     obstacle_max_range: 6.0
     obstacle_min_range: 0.25
     max_obstacle_height: 1.20
-    min_obstacle_height: 0.06  # 观测源接收下限（m）
-    observation_persistence: 0.0
-    expected_update_rate: 0.0
-```
-
-#### Jazzy（Gazebo）
-
-```yaml
-plugins: ["obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
-visual_obstacle_layer:
-  plugin: "nav2_costmap_2d::VoxelLayer"
-  enabled: true
-  footprint_clearing_enabled: false
-  combination_method: 1
-  origin_z: -0.035
-  z_resolution: 0.08
-  z_voxels: 16
-  mark_threshold: 0
-  unknown_threshold: 15
-  publish_voxel_map: false
-  min_obstacle_height: 0.06  # 图层标障下限（m）
-  max_obstacle_height: 1.20
-  observation_sources: visual_cloud
-  visual_cloud:
-    topic: /visual_obstacle/points
-    sensor_frame: ""  # 使用点云 header.frame_id，即相机光学帧
-    data_type: "PointCloud2"
-    clearing: true
-    marking: true
-    raytrace_max_range: 6.5
-    raytrace_min_range: 0.25
-    obstacle_max_range: 6.0
-    obstacle_min_range: 0.25
-    max_obstacle_height: 1.20
-    min_obstacle_height: -0.05  # 观测源接收下限（m）
+    min_obstacle_height: -0.05  # 观测源接收下限（m），Humble 改为 0.06
     observation_persistence: 0.0
     expected_update_rate: 0.0
 ```
@@ -185,8 +149,6 @@ visual_obstacle_layer:
 
 合并位置为 `global_costmap.global_costmap.ros__parameters`。以下片段以该层级为起点。
 
-#### Humble（香橙派）
-
 ```yaml
 plugins: ["static_layer", "obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
 visual_obstacle_layer:
@@ -200,6 +162,7 @@ visual_obstacle_layer:
   mark_threshold: 0
   unknown_threshold: 15
   publish_voxel_map: false
+  min_obstacle_height: 0.06  # 图层标障下限（m），Humble 移除此行
   max_obstacle_height: 1.20
   observation_sources: visual_cloud
   visual_cloud:
@@ -213,41 +176,7 @@ visual_obstacle_layer:
     obstacle_max_range: 6.0
     obstacle_min_range: 0.25
     max_obstacle_height: 1.20
-    min_obstacle_height: 0.06  # 观测源接收下限（m）
-    observation_persistence: 0.0
-    expected_update_rate: 0.0
-```
-
-#### Jazzy（Gazebo）
-
-```yaml
-plugins: ["static_layer", "obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
-visual_obstacle_layer:
-  plugin: "nav2_costmap_2d::VoxelLayer"
-  enabled: true
-  footprint_clearing_enabled: false
-  combination_method: 1
-  origin_z: -0.035
-  z_resolution: 0.08
-  z_voxels: 16
-  mark_threshold: 0
-  unknown_threshold: 15
-  publish_voxel_map: false
-  min_obstacle_height: 0.06  # 图层标障下限（m）
-  max_obstacle_height: 1.20
-  observation_sources: visual_cloud
-  visual_cloud:
-    topic: /visual_obstacle/points
-    sensor_frame: ""  # 使用点云 header.frame_id，即相机光学帧
-    data_type: "PointCloud2"
-    clearing: true
-    marking: true
-    raytrace_max_range: 8.0
-    raytrace_min_range: 0.25
-    obstacle_max_range: 6.0
-    obstacle_min_range: 0.25
-    max_obstacle_height: 1.20
-    min_obstacle_height: -0.05  # 观测源接收下限（m）
+    min_obstacle_height: -0.05  # 观测源接收下限（m），Humble 改为 0.06
     observation_persistence: 0.0
     expected_update_rate: 0.0
 ```
