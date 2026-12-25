@@ -1,118 +1,27 @@
-# ==============================================================================
-# 视觉避障模块参数配置（nav2_visual_obstacle）
-#
-# 说明：
-#   - 坐标系基准：target_frame = base_footprint（地面 z = 0.0 m，x 向前，y 向左，z 向上）
-#   - 自动支持两种深度图格式：
-#       * 16UC1（毫米，真机奥比中光 Gemini 336L）
-#       * 32FC1（米，Gazebo 仿真深度相机）
-#   - 所有高度、距离、滤波参数均支持在线热调参（无需重启节点）：
-#       ros2 param set /depth_obstacle_node min_obstacle_height 0.08
-#       ros2 param set /depth_obstacle_node max_obstacle_height 1.0
-#       ros2 param set /depth_obstacle_node max_obstacle_distance 2.5
-# ==============================================================================
+# nav2_visual_obstacle | 单点云采集参数
+# 由 nav2_visual_obstacle.launch.py 启动。标障、清除与高度范围在 Nav2 的
+# local_costmap 和 global_costmap 中配置，参见同目录 voxel_layer*.yaml。
 depth_obstacle_node:
   ros__parameters:
-    # -------------------- 话题配置 --------------------
+    # -------------------- 话题与订阅 QoS --------------------
     depth_image_topic: "/camera/depth/image_raw"
     camera_info_topic: "/camera/depth/camera_info"
-    output_scan_topic: "/visual_obstacle/scan"
+    # 与两张代价地图 visual_cloud.topic 保持一致
     output_points_topic: "/visual_obstacle/points"
-    output_markers_topic: "/visual_obstacle/markers"
-    # 深度订阅 QoS：false=RELIABLE（推荐，匹配奥比中光与 Gazebo，防止大图 UDP 分片丢包）；
-    # 若某些相机驱动强制发布 BEST_EFFORT，可改为 true
+    # 相机只提供 BEST_EFFORT 时设为 true
     use_best_effort_qos: false
 
-    # -------------------- 坐标系配置 --------------------
-    # 机器人地面投影坐标系（z=0 为地面）
-    target_frame: "base_footprint"
-    # 自动生成的相机地面投影扫描坐标系（与相机水平朝向对齐、z=0）
-    scan_frame: "visual_scan_frame"
-    # 留空表示自动读取深度图消息头的 frame_id（如 camera_color_optical_frame）
-    camera_optical_frame_override: ""
-    # 自动发布 base_footprint -> visual_scan_frame 静态 TF
-    publish_scan_frame_tf: true
+    # -------------------- 采样与深度单位 --------------------
+    frame_stride: 1          # 每 N 帧处理一帧
+    pixel_stride: 2          # 每 N 行、N 列取一个像素
+    depth_unit_scale: 0.001  # 16UC1 毫米转米；32FC1 直接使用米
 
-    # -------------------- 解耦式相机外参 TF（可选，免改原工程 robot_tf.yaml）--------------------
-    # Gazebo 仿真中 URDF 已自带相机 TF，设为 false；
-    # 真机香橙派部署时，设为 true 即可直接由本节点发布 laser_link -> camera_link，
-    # 完全不需要修改原工程 movebot_bringup/config/robot_tf.yaml
-    # 注意：实车 TF 树里的雷达帧名是 laser_link（与 lsm10_p.yaml、robot_tf.yaml 一致）
+    # -------------------- 光学帧与可选外参 --------------------
+    # 留空优先使用深度图的 frame_id，缺失时使用 CameraInfo 的 frame_id
+    camera_optical_frame_override: ""
+    # URDF 或原工程已发布相机外参时保持 false。下方为本车标定示例。
     publish_camera_extrinsic_tf: false
     camera_parent_frame: "laser_link"
     camera_child_frame: "camera_link"
-    camera_xyz: [0.042936580, 0.055750330, -0.087401301]
-    camera_rpy: [-0.002016586, 0.026141056, -0.005177480]
-
-    # -------------------- 高度限制参数（单位：米，相对地面 z=0）--------------------
-
-    # z > 1.20 m (max_obstacle_height)       高空区：直接忽略（横梁、门框、天花板）
-    # ───────────────────────────────────────── 1.20 m
-    # 有效下限 ≤ z ≤ 1.20 m                    障碍区：标为障碍物（纸箱、矮路沿、悬挑桌面）
-    # ───────────────────────────────────────── 有效下限 = min_obstacle_height + ground_slope_tolerance × 距离
-    # -0.20 m ≤ z < 有效下限                  地面区：检测范围内不标障、不投票
-    # ───────────────────────────────────────── -0.20 m (min_ground_height)
-    # z < -0.20 m                            异常地下区：直接丢弃（光滑地面反光鬼影/台阶跌落），不误清障碍
-
-
-    # 最小障碍物高度：低于此高度视为地面/低矮地贴予以忽略（推荐先从 0.06~0.08 m 起调）
-    min_obstacle_height: 0.06
-    # 最大障碍物高度：高于此高度（如门框、悬空标识、天花板）予以忽略（建议略高于车身总高），
-    # 仅保留 [有效下限, max_obstacle_height] 区间内的障碍
-    max_obstacle_height: 1.20
-    # 随距离递增的地面坡度/外参俯仰误差补偿（单位：米/米）
-    # 实际有效最小高度 = min_obstacle_height + ground_slope_tolerance * 水平距离
-    # 默认 0.005（2m 处放宽 1cm），兼顾低矮路沿(10~11cm)远距检出与抗地面误报；真机地面不平时可调到 0.01~0.015
-    ground_slope_tolerance: 0.005
-    # 有限深度点的最低有效高度，低于此值的点直接丢弃（含远景）
-    min_ground_height: -0.20
-
-    # -------------------- 距离与视场限制参数（单位：米 / 度）--------------------
-    # 最小检测水平距离（相对相机地面投影点，过滤过近盲区/车头边缘）
-    min_obstacle_distance: 0.25
-    # 最大检测水平距离（与单线激光全局 6.0 m 对齐；真机若 4~6 m 远处深度噪点较大可热调回 2.5~3.5 m）
-    max_obstacle_distance: 6.00
-    # 原始相机光轴深度范围过滤（过滤深度相机硬件有效量程外的数据，需 >= max_obstacle_distance）
-    min_depth_raw: 0.20
-    max_depth_raw: 7.00
-    # 横向最大检测范围 |y|（单侧半宽，6 m 处 ±41° 视场边缘约 ±3.94 m，设 4.00 m 覆盖完整视场）
-    max_lateral_distance: 4.00
-    # 是否手动裁剪水平视场角（false 时自动按 CameraInfo 水平视场生成）
-    use_custom_fov: false
-    fov_min_angle_deg: -43.0
-    fov_max_angle_deg: 43.0
-
-    # -------------------- 降采样、ROI 与抗噪滤波参数 --------------------
-    # 帧采样步长（1 = 每帧都处理；2 = 每 2 帧处理 1 帧；3 = 每 3 帧处理 1 帧，可按硬件负载在线热调）
-    frame_stride: 1
-    # 像素步长（2 = 每隔 2 像素采样，速度提升 4 倍；香橙派负载高时可设 3 或 4）
-    pixel_stride: 2
-    # 图像裁剪比例 [0.0, 1.0]（可裁掉图像边缘畸变区或始终拍到车体的底部区域）
-    roi_top_ratio: 0.0
-    roi_bottom_ratio: 1.0
-    roi_left_ratio: 0.0
-    roi_right_ratio: 1.0
-    # 3D 体素网格边长（米），建议与 Nav2 代价地图分辨率 0.05 m 一致
-    voxel_size: 0.05
-    # 单个 2D 地面垂直柱 (ix, iy) 内最少障碍像素数：滤除深度图孤立飞点/边缘噪点（噪点多时可调大到 6~10）
-    min_points_per_cell: 4
-    # 保留原参数名。每条射线仅统计远景点和符合方向限制的 +inf 像素
-    min_ground_points_per_beam: 3
-
-    # -------------------- 虚拟 2D LaserScan 输出参数（接入 Nav2 Costmap）--------------------
-    # 虚拟激光角分辨率（度）
-    scan_angle_increment_deg: 0.75
-    scan_range_min: 0.20 # 代码里也会自动取 min(scan_range_min, min_obstacle_distance)
-    # 需明显大于 Nav2 visual_obstacle_layer 的 obstacle_max_range 和 raytrace_max_range，
-    # 以便 +inf 射线仅清除空地、绝不产生远端假障碍弧线
-    scan_range_max: 10.0
-    # 是否对已确认无障碍的射线发布 +inf 以清除移走的动态障碍
-    clear_free_space: true
-
-    # -------------------- 深度单位与可视化 --------------------
-    # 16UC1 深度缩放因子（毫米 -> 米 = 0.001）；32FC1 自动按米处理
-    depth_unit_scale: 0.001
-    # 是否在有订阅者时生成并发布 /visual_obstacle/points 3D 调试点云（Nav2 单源 visual_scan 方案不依赖它；实车可设为 false 省算力）
-    publish_pointcloud: true
-    publish_markers: true
-    tf_lookup_timeout_sec: 0.05
+    camera_xyz: [0.042936580, 0.055750330, -0.087401301]  # m
+    camera_rpy: [-0.002016586, 0.026141056, -0.005177480]  # rad

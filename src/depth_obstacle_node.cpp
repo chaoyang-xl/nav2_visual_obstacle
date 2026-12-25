@@ -6,7 +6,8 @@
 
 // ============================================================================
 // MoveBot 视觉避障核心节点（depth_obstacle_node）
-// 功能：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
+// voxel_mode=true：仅反投影单点云，在 Nav2 VoxelLayer 内过滤、清除和标记。
+// 默认模式：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
 //      进行高度/距离/横向过滤、2D 柱体素去噪与空地投票，
 //      输出虚拟 2D 激光（/visual_obstacle/scan）、3D 点云（/visual_obstacle/points）
 //      以及 RViz 检测区域可视化标记（/visual_obstacle/markers）。
@@ -180,18 +181,21 @@ public:
   DepthObstacleNode()
   : Node("depth_obstacle_node")
   {
+    rcl_interfaces::msg::ParameterDescriptor startup;
+    startup.read_only = true;
+    voxel_mode_ = declare_parameter<bool>("voxel_mode", false, startup);
     declareAndLoadParameters();
 
-    tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
-    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+    if (!voxel_mode_) {
+      tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+      tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+    }
     static_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
     maybePublishCameraExtrinsicTf();
 
     const std::string depth_topic = this->get_parameter("depth_image_topic").as_string();
     const std::string info_topic = this->get_parameter("camera_info_topic").as_string();
-    const std::string scan_topic = this->get_parameter("output_scan_topic").as_string();
     const std::string cloud_topic = this->get_parameter("output_points_topic").as_string();
-    const std::string markers_topic = this->get_parameter("output_markers_topic").as_string();
     const bool use_best_effort = this->get_parameter("use_best_effort_qos").as_bool();
 
     // 默认使用 RELIABLE QoS，避免 640×480（约 1.2 MB）大图在 UDP 分片传输时丢包，
@@ -208,13 +212,23 @@ public:
       std::bind(&DepthObstacleNode::depthCallback, this, std::placeholders::_1));
 
     auto pub_qos = rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
-    scan_pub_ = this->create_publisher<sensor_msgs::msg::LaserScan>(scan_topic, pub_qos);
     cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(cloud_topic, pub_qos);
-    marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(markers_topic, pub_qos);
+    std::string scan_topic;
+    if (!voxel_mode_) {
+      scan_topic = this->get_parameter("output_scan_topic").as_string();
+      const std::string markers_topic = this->get_parameter("output_markers_topic").as_string();
+      scan_pub_ = this->create_publisher<sensor_msgs::msg::LaserScan>(scan_topic, pub_qos);
+      marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(markers_topic, pub_qos);
+    }
 
     param_cb_handle_ = this->add_on_set_parameters_callback(
       std::bind(&DepthObstacleNode::onParametersSet, this, std::placeholders::_1));
 
+    if (voxel_mode_) {
+      RCLCPP_INFO(get_logger(), "VoxelLayer XYZ cloud: %s -> %s, pixel_stride=%d",
+        depth_topic.c_str(), cloud_topic.c_str(), params_.pixel_stride);
+      return;
+    }
     RCLCPP_INFO(
       this->get_logger(),
       "depth_obstacle_node started | depth=%s info=%s -> scan=%s points=%s | "
@@ -232,18 +246,11 @@ private:
   {
     this->declare_parameter<std::string>("depth_image_topic", "/camera/depth/image_raw");
     this->declare_parameter<std::string>("camera_info_topic", "/camera/depth/camera_info");
-    this->declare_parameter<std::string>("output_scan_topic", "/visual_obstacle/scan");
     this->declare_parameter<std::string>("output_points_topic", "/visual_obstacle/points");
-    this->declare_parameter<std::string>("output_markers_topic", "/visual_obstacle/markers");
     this->declare_parameter<bool>("use_best_effort_qos", false);
 
-    params_.target_frame = this->declare_parameter<std::string>("target_frame", params_.target_frame);
-    params_.scan_frame = this->declare_parameter<std::string>("scan_frame", params_.scan_frame);
     params_.camera_optical_frame_override = this->declare_parameter<std::string>(
       "camera_optical_frame_override", params_.camera_optical_frame_override);
-    params_.publish_scan_frame_tf = this->declare_parameter<bool>(
-      "publish_scan_frame_tf", params_.publish_scan_frame_tf);
-
     params_.publish_camera_extrinsic_tf = this->declare_parameter<bool>(
       "publish_camera_extrinsic_tf", params_.publish_camera_extrinsic_tf);
     params_.camera_parent_frame = this->declare_parameter<std::string>(
@@ -254,6 +261,22 @@ private:
       "camera_xyz", params_.camera_xyz);
     params_.camera_rpy = this->declare_parameter<std::vector<double>>(
       "camera_rpy", params_.camera_rpy);
+
+    params_.frame_stride = std::max(
+      1, static_cast<int>(this->declare_parameter<int>("frame_stride", params_.frame_stride)));
+    params_.pixel_stride = this->declare_parameter<int>("pixel_stride", params_.pixel_stride);
+    params_.depth_unit_scale = this->declare_parameter<double>(
+      "depth_unit_scale", params_.depth_unit_scale);
+    if (voxel_mode_) {
+      return;  // 三维模式只暴露采集参数，过滤参数由 Nav2 管理。
+    }
+
+    this->declare_parameter<std::string>("output_scan_topic", "/visual_obstacle/scan");
+    this->declare_parameter<std::string>("output_markers_topic", "/visual_obstacle/markers");
+    params_.target_frame = this->declare_parameter<std::string>("target_frame", params_.target_frame);
+    params_.scan_frame = this->declare_parameter<std::string>("scan_frame", params_.scan_frame);
+    params_.publish_scan_frame_tf = this->declare_parameter<bool>(
+      "publish_scan_frame_tf", params_.publish_scan_frame_tf);
 
     params_.min_obstacle_height = this->declare_parameter<double>(
       "min_obstacle_height", params_.min_obstacle_height);
@@ -281,9 +304,6 @@ private:
     params_.fov_max_angle_deg = this->declare_parameter<double>(
       "fov_max_angle_deg", params_.fov_max_angle_deg);
 
-    params_.frame_stride = std::max(
-      1, static_cast<int>(this->declare_parameter<int>("frame_stride", params_.frame_stride)));
-    params_.pixel_stride = this->declare_parameter<int>("pixel_stride", params_.pixel_stride);
     params_.roi_top_ratio = this->declare_parameter<double>("roi_top_ratio", params_.roi_top_ratio);
     params_.roi_bottom_ratio = this->declare_parameter<double>(
       "roi_bottom_ratio", params_.roi_bottom_ratio);
@@ -306,8 +326,6 @@ private:
     params_.clear_free_space = this->declare_parameter<bool>(
       "clear_free_space", params_.clear_free_space);
 
-    params_.depth_unit_scale = this->declare_parameter<double>(
-      "depth_unit_scale", params_.depth_unit_scale);
     params_.publish_pointcloud = this->declare_parameter<bool>(
       "publish_pointcloud", params_.publish_pointcloud);
     params_.publish_markers = this->declare_parameter<bool>(
@@ -451,6 +469,9 @@ private:
     }
 
     params_ = next;
+    if (voxel_mode_) {
+      return result;
+    }
     RCLCPP_INFO(
       this->get_logger(),
       "Updated params: height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm "
@@ -638,6 +659,28 @@ private:
       return;
     }
 
+    // 若深度图分辨率与 CameraInfo 声明不一致，按比例缩放相机内参
+    const double scale_x = static_cast<double>(msg->width) / static_cast<double>(info_w);
+    const double scale_y = static_cast<double>(msg->height) / static_cast<double>(info_h);
+    const double inv_fx = 1.0 / (fx * scale_x);
+    const double inv_fy = 1.0 / (fy * scale_y);
+    const double scx = cx * scale_x;
+    const double scy = cy * scale_y;
+
+    // 单点云路径不进入二维高度过滤、柱去噪、射线投票或扫描生成。
+    if (voxel_mode_) {
+      if (cloud_pub_->get_subscription_count() > 0) {
+        if (is_16u) {
+          projectCloud<uint16_t>(*msg, optical_frame, cfg.pixel_stride, cfg.depth_unit_scale,
+            inv_fx, inv_fy, scx, scy);
+        } else {
+          projectCloud<float>(*msg, optical_frame, cfg.pixel_stride, 1.0,
+            inv_fx, inv_fy, scx, scy);
+        }
+      }
+      return;
+    }
+
     geometry_msgs::msg::TransformStamped tf_cam_to_base;
     try {
       tf_cam_to_base = tf_buffer_->lookupTransform(
@@ -669,14 +712,6 @@ private:
     const double sin_yaw = std::sin(cam_yaw);
 
     maybePublishScanFrameTf(cfg, msg->header.stamp, tx, ty, cam_yaw);
-
-    // 若深度图分辨率与 CameraInfo 声明不一致，按比例缩放相机内参
-    const double scale_x = static_cast<double>(msg->width) / static_cast<double>(info_w);
-    const double scale_y = static_cast<double>(msg->height) / static_cast<double>(info_h);
-    const double inv_fx = 1.0 / (fx * scale_x);
-    const double inv_fy = 1.0 / (fy * scale_y);
-    const double scx = cx * scale_x;
-    const double scy = cy * scale_y;
 
     // 计算虚拟 LaserScan 的水平角范围（位于 visual_scan_frame 下）
     constexpr double kDegToRad = M_PI / 180.0;
@@ -895,7 +930,33 @@ private:
     }
   }
 
-  // 打包并发布去噪后的 3D 障碍物 PointCloud2（位于 target_frame）
+  // 光学坐标系下的真实端点。包括地面和远景，标记与清除均由 Nav2 决定。
+  template<typename T>
+  void projectCloud(
+    const sensor_msgs::msg::Image & image, const std::string & frame, int pixel_stride,
+    double scale, double inv_fx, double inv_fy, double cx, double cy)
+  {
+    const uint32_t step = static_cast<uint32_t>(std::max(1, pixel_stride));
+    cloud_xyz_.clear();
+    for (uint32_t v = 0; v < image.height; v += step) {
+      const auto * row = image.data.data() + static_cast<size_t>(v) * image.step;
+      const double dy = (v - cy) * inv_fy;
+      for (uint32_t u = 0; u < image.width; u += step) {
+        T raw;
+        std::memcpy(&raw, row + static_cast<size_t>(u) * sizeof(T), sizeof(T));
+        const double depth = raw * scale;
+        if (!std::isfinite(depth) || depth <= 0.0) {
+          continue;
+        }
+        cloud_xyz_.push_back(static_cast<float>((u - cx) * inv_fx * depth));
+        cloud_xyz_.push_back(static_cast<float>(dy * depth));
+        cloud_xyz_.push_back(static_cast<float>(depth));
+      }
+    }
+    publishPointCloud(image.header.stamp, frame, cloud_xyz_);
+  }
+
+  // 两种模式共用 XYZ 打包逻辑。
   void publishPointCloud(
     const builtin_interfaces::msg::Time & stamp,
     const std::string & frame_id,
@@ -1008,6 +1069,7 @@ private:
     marker_pub_->publish(arr);
   }
 
+  bool voxel_mode_{false};
   Params params_;
   std::mutex param_mutex_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;

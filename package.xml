@@ -4,10 +4,8 @@
   <name>nav2_visual_obstacle</name>
   <version>0.1.0</version>
   <description>
-    Depth-camera-based low-ground and 3D obstacle detection node with parameterized height,
-    distance, FOV, 2D-column voxel denoising, continuous voxel angular projection, decoupled camera
-    extrinsic TF, and live parameter hot-tuning for Nav2 costmap integration.
-    Compatible with ROS 2 Humble (Orange Pi + Orbbec Gemini 336L) and ROS 2 Jazzy (Gazebo).
+    Depth image to optical-frame PointCloud2 for Nav2 VoxelLayer, with sampling,
+    optional camera extrinsics and local/global costmap configuration examples.
   </description>
   <maintainer email="weiyu@movebot.local">weiyu</maintainer>
   <license>Apache-2.0</license>
@@ -21,6 +19,11 @@
   <depend>visualization_msgs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
+
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>

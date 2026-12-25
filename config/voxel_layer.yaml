@@ -1,0 +1,69 @@
+# Nav2 参数合并示例。保留原有地图参数和其他插件配置，不要用本文件覆盖整份 nav2_params.yaml。
+# 在现有 plugins 中将 visual_obstacle_layer 放到 inflation_layer 前，再复制同级视觉层。
+# Jazzy 单源：观测源保留地面用于清除，图层单独限制标障高度。
+
+local_costmap:
+  local_costmap:
+    ros__parameters:
+      plugins: ["obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
+      visual_obstacle_layer:
+        plugin: "nav2_costmap_2d::VoxelLayer"
+        enabled: true
+        footprint_clearing_enabled: false
+        combination_method: 1
+        origin_z: -0.035
+        z_resolution: 0.08
+        z_voxels: 16
+        mark_threshold: 0
+        unknown_threshold: 15
+        publish_voxel_map: false
+        min_obstacle_height: 0.06  # 图层标障下限（m）
+        max_obstacle_height: 1.20
+        observation_sources: visual_cloud
+        visual_cloud:
+          topic: /visual_obstacle/points
+          sensor_frame: ""  # 使用点云 header.frame_id，即相机光学帧
+          data_type: "PointCloud2"
+          clearing: true
+          marking: true
+          raytrace_max_range: 6.5
+          raytrace_min_range: 0.25
+          obstacle_max_range: 6.0
+          obstacle_min_range: 0.25
+          max_obstacle_height: 1.20
+          min_obstacle_height: -0.05  # 观测源接收下限（m）
+          observation_persistence: 0.0
+          expected_update_rate: 0.0
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      plugins: ["static_layer", "obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
+      visual_obstacle_layer:
+        plugin: "nav2_costmap_2d::VoxelLayer"
+        enabled: true
+        footprint_clearing_enabled: false
+        combination_method: 1
+        origin_z: -0.035
+        z_resolution: 0.08
+        z_voxels: 16
+        mark_threshold: 0
+        unknown_threshold: 15
+        publish_voxel_map: false
+        min_obstacle_height: 0.06  # 图层标障下限（m）
+        max_obstacle_height: 1.20
+        observation_sources: visual_cloud
+        visual_cloud:
+          topic: /visual_obstacle/points
+          sensor_frame: ""  # 使用点云 header.frame_id，即相机光学帧
+          data_type: "PointCloud2"
+          clearing: true
+          marking: true
+          raytrace_max_range: 8.0
+          raytrace_min_range: 0.25
+          obstacle_max_range: 6.0
+          obstacle_min_range: 0.25
+          max_obstacle_height: 1.20
+          min_obstacle_height: -0.05  # 观测源接收下限（m）
+          observation_persistence: 0.0
+          expected_update_rate: 0.0
