@@ -139,7 +139,7 @@ struct Params
   double min_obstacle_height{0.06};                     // 最小障碍高度（低于视为地面/地垫忽略）
   double max_obstacle_height{1.20};                     // 最大障碍高度（高于视为高空横梁/天花板忽略）
   double ground_slope_tolerance{0.005};                 // 随距离递增的地面坡度/俯仰角误差补偿系数（m/m）
-  double min_ground_height{-0.20};                      // 判定为“有效地面点”的最低高度下限
+  double min_ground_height{-0.20};                      // 有限深度点的最低有效高度（含远景）
 
   // 距离与视场角过滤参数（水平距离相对相机地面投影点）
   double min_obstacle_distance{0.25};                   // 最小检测水平距离（m）
@@ -160,7 +160,7 @@ struct Params
   double roi_right_ratio{1.0};                          // 图像有效区域右边界比例 [0, 1]
   double voxel_size{0.05};                              // 体素网格边长（m，建议与代价地图分辨率一致）
   int min_points_per_cell{4};                           // 单个 (ix, iy) 垂直柱内最少像素数（过滤孤立飞点）
-  int min_ground_points_per_beam{3};                    // 单条射线确认“前方为空地”所需最少地面/远景像素数
+  int min_ground_points_per_beam{3};                    // 每条射线所需最少远景和有效 +inf 票数
 
   // 虚拟 2D LaserScan 输出参数
   double scan_angle_increment_deg{0.75};                // 虚拟激光角分辨率（度）
@@ -790,15 +790,15 @@ private:
         }
         const double dist = ray.horizontal * depth_m;
         const bool far = depth_m > cfg.max_depth_raw || dist > cfg.max_obstacle_distance;
-        const bool floor = z < cfg.min_obstacle_height + cfg.ground_slope_tolerance * dist &&
-          dist >= cfg.min_obstacle_distance;
-        if (far || floor) {
+        if (far) {
           if (cfg.clear_free_space) {
             ++clear_votes_[b];
           }
           continue;
         }
-        if (dist < cfg.min_obstacle_distance ||
+        // 检测范围内的地面点既不标障，也不参与清除投票。
+        if (z < cfg.min_obstacle_height + cfg.ground_slope_tolerance * dist ||
+          dist < cfg.min_obstacle_distance ||
           std::abs(ray.lateral * depth_m) > cfg.max_lateral_distance)
         {
           continue;
