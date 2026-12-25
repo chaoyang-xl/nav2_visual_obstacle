@@ -17,14 +17,12 @@ nav2_visual_obstacle/
 ├── README.md
 ├── package.xml
 ├── config/
-│   ├── visual_obstacle_params.yaml     # 深度节点参数
-│   └── voxel_layer.yaml                # Nav2 局部和全局视觉层接入示例
+│   └── visual_obstacle_params.yaml      # 视觉节点参数配置文件
 ├── imgs/
 │   ├── Nav2_Distance.png
 │   └── Nav2_Height.png
 ├── launch/
-│   ├── nav2_visual_obstacle.launch.py  # 对接已有机器人系统
-│   └── voxel_gazebo.launch.py          # 可选的 MoveBot 仿真
+│   └── nav2_visual_obstacle.launch.py
 └── src/
     └── depth_obstacle_node.cpp
 ```
@@ -74,12 +72,12 @@ source install/setup.bash
 ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py
 ```
 
-需要自定义参数时追加 `params_file:=/绝对路径/visual_obstacle_params.yaml`。连接已有仿真时追加 `use_sim_time:=true`。标准入口自动设置 `voxel_mode:=true`。自行编写 Node 启动项时也要显式传入该布尔值，直接运行可执行文件仍默认使用二维兼容路径。
+需要自定义参数时追加 `params_file:=/绝对路径/visual_obstacle_params.yaml`。连接已有仿真时追加 `use_sim_time:=true`。本分支默认 `voxel_mode: true`，相机节点只发布单点云。
 
-有 `movebot_gazebo_sim` 的 Jazzy 工作空间可单独运行下列命令。它会同时启动相机、视觉节点与 Nav2，请勿重复启动。对接自有机器人无需安装仿真包。
+使用 MoveBot 仿真时，先核对仿真包 `config/nav2_params_sim.yaml` 中的两张代价地图已按下文配置，再运行下列命令。它会同时启动相机、视觉节点与 Nav2，请勿重复启动。对接自有机器人无需安装仿真包。
 
 ```bash
-ros2 launch nav2_visual_obstacle voxel_gazebo.launch.py
+ros2 launch movebot_gazebo_sim sim_visual_avoidance.launch.py
 ```
 
 ## 常用参数与在线热调
@@ -101,20 +99,45 @@ ros2 param set /depth_obstacle_node frame_stride 2
 
 ## 接入 Nav2 代价地图配置示例
 
-将 [voxel_layer.yaml](config/voxel_layer.yaml) 中的局部和全局视觉层合并到原工程的 `nav2_params.yaml`，保留原有导航配置。
+在对接方原有的 `nav2_params.yaml` 中配置局部和全局代价地图。下面给出 MoveBot 的插件顺序、原激光层和视觉层。激光雷达使用 `/scan`，相机使用 `/visual_obstacle/points`。两者各自标记和清除，最后统一膨胀。
 
-1. 在两张地图各自的 `ros__parameters` 下编辑已有的 `plugins`，把 `visual_obstacle_layer` 插入 `inflation_layer` 之前。保留其他插件及其顺序，不要再添加第二个 `plugins` 键。
-2. 在 `obstacle_layer` 同级添加下方的 `visual_obstacle_layer`。从 main 升级时直接替换旧视觉层整段，移除旧 `visual_scan` 子项。保留原来的雷达 `scan`、地图坐标系、footprint 和控制器。
-3. 确认两处 `visual_cloud.topic` 与节点的 `output_points_topic` 相同。重启 Nav2 后，按文末清单核验。
+- 保留原工程的 `obstacle_layer`、`static_layer`、`inflation_layer` 及其他插件的参数。下方激光参数仅供核对，已有雷达配置时不要重复添加或覆盖。
+- 在已有 `plugins` 中将 `visual_obstacle_layer` 放到 `inflation_layer` 前。由 main 升级时，直接替换原来的视觉层整段，移除 `visual_scan` 子项。
+- 两处 `visual_cloud.topic` 须与 `output_points_topic` 一致。修改后重启 Nav2。
 
-**Humble 手动接入**时，两张地图都要将 `visual_cloud.min_obstacle_height` 从 `-0.05` 改为 `0.06`，并移除图层外层的 `min_obstacle_height`。上游 [Humble](https://github.com/ros-navigation/navigation2/blob/humble/nav2_costmap_2d/plugins/voxel_layer.cpp#L176-L202) 缺少 [Jazzy 的图层标记高度下限判断](https://github.com/ros-navigation/navigation2/blob/jazzy/nav2_costmap_2d/plugins/voxel_layer.cpp#L184-L192)，因此低于 6 cm 的点也不参与清除。Jazzy 直接使用下方配置。包内 `voxel_gazebo.launch.py` 自动处理此差异。
+**Humble 手动接入**时，两张地图都要将 `visual_cloud.min_obstacle_height` 从 `-0.05` 改为 `0.06`，并移除图层外层的 `min_obstacle_height`。上游 [Humble](https://github.com/ros-navigation/navigation2/blob/humble/nav2_costmap_2d/plugins/voxel_layer.cpp#L176-L202) 缺少 [Jazzy 的图层标记高度下限判断](https://github.com/ros-navigation/navigation2/blob/jazzy/nav2_costmap_2d/plugins/voxel_layer.cpp#L184-L192)，因此低于 6 cm 的点也不参与清除。Jazzy 直接使用下方配置。
 
 ### 1. `local_costmap`
 
-合并位置为 `local_costmap.local_costmap.ros__parameters`。以下片段以该层级为起点。
+配置位置为 `local_costmap.local_costmap.ros__parameters`。以下片段以该层级为起点。
 
 ```yaml
 plugins: ["obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
+
+# 单线激光雷达（保留原工程配置）
+obstacle_layer:
+  plugin: "nav2_costmap_2d::ObstacleLayer"
+  enabled: true
+  footprint_clearing_enabled: false
+  combination_method: 1
+  observation_sources: scan
+  scan:
+    topic: /scan
+    sensor_frame: laser_link
+    data_type: "LaserScan"
+    clearing: true
+    marking: true
+    inf_is_valid: true
+    raytrace_max_range: 4.0
+    raytrace_min_range: 0.05
+    obstacle_max_range: 3.5
+    obstacle_min_range: 0.05
+    max_obstacle_height: 2.0
+    min_obstacle_height: 0.0
+    observation_persistence: 0.0
+    expected_update_rate: 0.0
+
+# 深度相机（单点云）
 visual_obstacle_layer:
   plugin: "nav2_costmap_2d::VoxelLayer"
   enabled: true
@@ -147,10 +170,35 @@ visual_obstacle_layer:
 
 ### 2. `global_costmap`
 
-合并位置为 `global_costmap.global_costmap.ros__parameters`。以下片段以该层级为起点。
+配置位置为 `global_costmap.global_costmap.ros__parameters`。以下片段以该层级为起点。
 
 ```yaml
 plugins: ["static_layer", "obstacle_layer", "visual_obstacle_layer", "inflation_layer"]
+
+# 单线激光雷达（保留原工程配置）
+obstacle_layer:
+  plugin: "nav2_costmap_2d::ObstacleLayer"
+  enabled: true
+  footprint_clearing_enabled: false
+  combination_method: 1
+  observation_sources: scan
+  scan:
+    topic: /scan
+    sensor_frame: laser_link
+    data_type: "LaserScan"
+    clearing: true
+    marking: true
+    inf_is_valid: true
+    raytrace_max_range: 8.0
+    raytrace_min_range: 0.05
+    obstacle_max_range: 6.0
+    obstacle_min_range: 0.05
+    max_obstacle_height: 2.0
+    min_obstacle_height: 0.0
+    observation_persistence: 0.0
+    expected_update_rate: 0.0
+
+# 深度相机（单点云）
 visual_obstacle_layer:
   plugin: "nav2_costmap_2d::VoxelLayer"
   enabled: true

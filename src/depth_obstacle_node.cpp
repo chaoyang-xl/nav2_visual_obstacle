@@ -7,7 +7,7 @@
 // ============================================================================
 // MoveBot 视觉避障核心节点（depth_obstacle_node）
 // voxel_mode=true：仅反投影单点云，在 Nav2 VoxelLayer 内过滤、清除和标记。
-// 默认模式：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
+// 二维兼容模式：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
 //      进行高度/距离/横向过滤、2D 柱体素去噪与空地投票，
 //      输出虚拟 2D 激光（/visual_obstacle/scan）、3D 点云（/visual_obstacle/points）
 //      以及 RViz 检测区域可视化标记（/visual_obstacle/markers）。
@@ -183,7 +183,7 @@ public:
   {
     rcl_interfaces::msg::ParameterDescriptor startup;
     startup.read_only = true;
-    voxel_mode_ = declare_parameter<bool>("voxel_mode", false, startup);
+    voxel_mode_ = declare_parameter<bool>("voxel_mode", true, startup);
     declareAndLoadParameters();
 
     if (!voxel_mode_) {
@@ -1069,7 +1069,7 @@ private:
     marker_pub_->publish(arr);
   }
 
-  bool voxel_mode_{false};
+  bool voxel_mode_{true};
   Params params_;
   std::mutex param_mutex_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;

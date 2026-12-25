@@ -29,7 +29,7 @@ def generate_launch_description():
         output='screen',
         parameters=[
             LaunchConfiguration('params_file'),
-            {'use_sim_time': LaunchConfiguration('use_sim_time'), 'voxel_mode': True},
+            {'use_sim_time': LaunchConfiguration('use_sim_time')},
         ],
     )
 
