@@ -22,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -51,6 +52,7 @@ struct Column
   int last{-1};
   double nearest{std::numeric_limits<double>::infinity()};
   double bearing_sum{0.0};
+  bool lidar_matched{false};
 };
 
 struct Ray
@@ -169,6 +171,15 @@ struct Params
   double scan_range_min{0.20};                          // LaserScan 消息声明的最小测距（m）
   double scan_range_max{10.0};                          // LaserScan 消息声明的最大测距（m，需大于清除半径）
   bool clear_free_space{true};                          // 是否对已确认空地射线发 +inf 触发 Nav2 动态清除
+
+  // 激光辅助去重参数（方案 A：剔除已被单线激光扫到的重合障碍，视觉仅作增量补充）
+  bool enable_lidar_filter{true};                       // 是否启用激光辅助去重（激光断流或超时时自动回退全量视觉）
+  std::string lidar_scan_topic{"/scan"};                // 单线激光雷达话题
+  double lidar_match_radius{0.20};                      // 2D 欧氏匹配基础半径（m）
+  double lidar_match_range_scale{0.04};                 // 随距离放宽的匹配容差系数（tol = radius + scale * dist）
+  bool lidar_suppress_behind{true};                     // 同射线方向上，若视觉障碍位于激光命中之后（r_v >= r_l）也一并剔除
+  double lidar_max_age_sec{1.0};                        // 激光数据最大有效时效（秒），超时自动回退全量视觉
+
   // 深度单位缩放、调试话题与 TF 超时参数
   double depth_unit_scale{0.001};                       // 16UC1 深度缩放因子（毫米转米为 0.001）
   bool publish_pointcloud{true};                        // 是否发布 /visual_obstacle/points 点云
@@ -209,6 +220,12 @@ public:
       depth_topic, sub_qos,
       std::bind(&DepthObstacleNode::depthCallback, this, std::placeholders::_1));
 
+    // 激光订阅使用 BEST_EFFORT，同时兼容 RELIABLE（如实车 LSLiDAR）与 BEST_EFFORT（SensorDataQoS）发布端
+    auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(5)).best_effort();
+    lidar_sub_ = this->create_subscription<sensor_msgs::msg::LaserScan>(
+      params_.lidar_scan_topic, lidar_qos,
+      std::bind(&DepthObstacleNode::lidarCallback, this, std::placeholders::_1));
+
     auto pub_qos = rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
     scan_pub_ = this->create_publisher<sensor_msgs::msg::LaserScan>(scan_topic, pub_qos);
     cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(cloud_topic, pub_qos);
@@ -219,10 +236,14 @@ public:
 
     RCLCPP_INFO(
       this->get_logger(),
-      "depth_obstacle_node started | depth=%s info=%s -> scan=%s points=%s | "
+      "depth_obstacle_node started | depth=%s info=%s lidar=%s(filter=%s,r=%.2f+%.2f*d,behind=%s) -> scan=%s points=%s | "
       "height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm frame_stride=%d pixel_stride=%d "
       "voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm",
-      depth_topic.c_str(), info_topic.c_str(), scan_topic.c_str(), cloud_topic.c_str(),
+      depth_topic.c_str(), info_topic.c_str(), params_.lidar_scan_topic.c_str(),
+      params_.enable_lidar_filter ? "on" : "off",
+      params_.lidar_match_radius, params_.lidar_match_range_scale,
+      params_.lidar_suppress_behind ? "on" : "off",
+      scan_topic.c_str(), cloud_topic.c_str(),
       params_.min_obstacle_height, params_.max_obstacle_height,
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.frame_stride, params_.pixel_stride,
@@ -314,6 +335,19 @@ private:
     params_.clear_free_space = this->declare_parameter<bool>(
       "clear_free_space", params_.clear_free_space);
 
+    params_.enable_lidar_filter = this->declare_parameter<bool>(
+      "enable_lidar_filter", params_.enable_lidar_filter);
+    params_.lidar_scan_topic = this->declare_parameter<std::string>(
+      "lidar_scan_topic", params_.lidar_scan_topic);
+    params_.lidar_match_radius = this->declare_parameter<double>(
+      "lidar_match_radius", params_.lidar_match_radius);
+    params_.lidar_match_range_scale = this->declare_parameter<double>(
+      "lidar_match_range_scale", params_.lidar_match_range_scale);
+    params_.lidar_suppress_behind = this->declare_parameter<bool>(
+      "lidar_suppress_behind", params_.lidar_suppress_behind);
+    params_.lidar_max_age_sec = this->declare_parameter<double>(
+      "lidar_max_age_sec", params_.lidar_max_age_sec);
+
     params_.depth_unit_scale = this->declare_parameter<double>(
       "depth_unit_scale", params_.depth_unit_scale);
     params_.publish_pointcloud = this->declare_parameter<bool>(
@@ -397,6 +431,16 @@ private:
         next.scan_range_max = p.as_double();
       } else if (name == "clear_free_space") {
         next.clear_free_space = p.as_bool();
+      } else if (name == "enable_lidar_filter") {
+        next.enable_lidar_filter = p.as_bool();
+      } else if (name == "lidar_match_radius") {
+        next.lidar_match_radius = p.as_double();
+      } else if (name == "lidar_match_range_scale") {
+        next.lidar_match_range_scale = p.as_double();
+      } else if (name == "lidar_suppress_behind") {
+        next.lidar_suppress_behind = p.as_bool();
+      } else if (name == "lidar_max_age_sec") {
+        next.lidar_max_age_sec = p.as_double();
       } else if (name == "depth_unit_scale") {
         next.depth_unit_scale = p.as_double();
       } else if (name == "publish_pointcloud") {
@@ -462,17 +506,29 @@ private:
       result.reason = "fov_min_angle_deg must be < fov_max_angle_deg";
       return result;
     }
+    if (next.lidar_match_radius < 0.0 || next.lidar_match_range_scale < 0.0 ||
+      next.lidar_max_age_sec <= 0.0)
+    {
+      result.successful = false;
+      result.reason =
+        "lidar_match_radius>=0, lidar_match_range_scale>=0, lidar_max_age_sec>0 required";
+      return result;
+    }
 
     params_ = next;
     RCLCPP_INFO(
       this->get_logger(),
       "Updated params: height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm "
-      "slope=%.4f voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm frame_stride=%d pixel_stride=%d",
+      "slope=%.4f voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm "
+      "lidar_filter=%s(r=%.2f+%.2f*d,behind=%s) frame_stride=%d pixel_stride=%d",
       params_.min_obstacle_height, params_.max_obstacle_height,
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.ground_slope_tolerance,
       params_.voxel_size, params_.min_points_per_cell,
       params_.min_neighbors_per_cell, params_.max_depth_jump_m,
+      params_.enable_lidar_filter ? "on" : "off",
+      params_.lidar_match_radius, params_.lidar_match_range_scale,
+      params_.lidar_suppress_behind ? "on" : "off",
       params_.frame_stride, params_.pixel_stride);
     return result;
   }
@@ -496,6 +552,14 @@ private:
     info_height_ = msg->height;
     info_frame_id_ = msg->header.frame_id;
     has_camera_info_ = true;
+  }
+
+  // 单线激光雷达回调：缓存最新一帧扫描用于方案 A 激光辅助去重
+  void lidarCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
+  {
+    std::lock_guard<std::mutex> lock(lidar_mutex_);
+    latest_lidar_ = msg;
+    lidar_recv_time_ = this->get_clock()->now();
   }
 
   // 可选发布相机外参静态 TF（实车免改原工程 robot_tf.yaml）
@@ -888,6 +952,159 @@ private:
       std::max(cfg.scan_range_max, cfg.max_obstacle_distance + 2.0));
     scan_msg.ranges.assign(static_cast<size_t>(num_beams), kNan);
 
+    // [5a/6] 方案 A：若启用激光辅助去重且 /scan 有效，将激光点投影至 target_frame 与 visual_scan_frame，
+    //        标记已被激光覆盖（2D 邻域重合或位于同射线激光命中之后）的视觉柱。
+    bool lidar_active = false;
+    size_t lidar_suppressed_columns = 0;
+    lidar_suppressed_beam_.assign(static_cast<size_t>(num_beams), 0);
+    if (cfg.enable_lidar_filter) {
+      sensor_msgs::msg::LaserScan::ConstSharedPtr lidar_msg;
+      rclcpp::Time lidar_time(0, 0, this->get_clock()->get_clock_type());
+      {
+        std::lock_guard<std::mutex> lock(lidar_mutex_);
+        lidar_msg = latest_lidar_;
+        lidar_time = lidar_recv_time_;
+      }
+
+      if (!lidar_msg) {
+        RCLCPP_INFO_THROTTLE(
+          this->get_logger(), *this->get_clock(), 10000,
+          "enable_lidar_filter=true but no %s received yet; falling back to unfiltered visual output.",
+          cfg.lidar_scan_topic.c_str());
+      } else {
+        const double age_sec = std::abs((this->get_clock()->now() - lidar_time).seconds());
+        if (age_sec > cfg.lidar_max_age_sec) {
+          RCLCPP_WARN_THROTTLE(
+            this->get_logger(), *this->get_clock(), 5000,
+            "LiDAR scan on %s is stale (age=%.2fs > %.2fs); falling back to unfiltered visual output.",
+            cfg.lidar_scan_topic.c_str(), age_sec, cfg.lidar_max_age_sec);
+        } else if (!lidar_msg->header.frame_id.empty()) {
+          try {
+            const auto tf_lidar_to_base = tf_buffer_->lookupTransform(
+              cfg.target_frame, lidar_msg->header.frame_id, tf2::TimePointZero,
+              tf2::durationFromSec(cfg.tf_lookup_timeout_sec));
+            const auto & ltr = tf_lidar_to_base.transform.translation;
+            const auto & lrq = tf_lidar_to_base.transform.rotation;
+            tf2::Matrix3x3 lrot(tf2::Quaternion(lrq.x, lrq.y, lrq.z, lrq.w));
+            const double lr00 = lrot[0][0], lr01 = lrot[0][1];
+            const double lr10 = lrot[1][0], lr11 = lrot[1][1];
+            const double ltx = ltr.x, lty = ltr.y;
+
+            const double max_tol =
+              cfg.lidar_match_radius + cfg.lidar_match_range_scale * cfg.max_obstacle_distance;
+            const double cell_size = std::max(0.10, max_tol);
+            const double inv_cell = 1.0 / cell_size;
+            const double keep_max_r = cfg.max_obstacle_distance + max_tol + 0.5;
+
+            lidar_grid_.clear();
+            lidar_beam_min_.assign(static_cast<size_t>(num_beams), kInf);
+
+            const size_t n_rays = lidar_msg->ranges.size();
+            for (size_t i = 0; i < n_rays; ++i) {
+              const float r = lidar_msg->ranges[i];
+              if (!std::isfinite(r) || r < lidar_msg->range_min || r > lidar_msg->range_max) {
+                continue;
+              }
+              const double a = static_cast<double>(lidar_msg->angle_min) +
+                static_cast<double>(i) * static_cast<double>(lidar_msg->angle_increment);
+              const double plx = static_cast<double>(r) * std::cos(a);
+              const double ply = static_cast<double>(r) * std::sin(a);
+              const double bx = lr00 * plx + lr01 * ply + ltx;
+              const double by = lr10 * plx + lr11 * ply + lty;
+
+              // 投影到 visual_scan_frame 水平坐标系（复用当前帧相机水平位姿 tx, ty, cam_yaw）
+              const double dvx = bx - tx;
+              const double dvy = by - ty;
+              const double xs_v = cos_yaw * dvx + sin_yaw * dvy;
+              const double ys_v = -sin_yaw * dvx + cos_yaw * dvy;
+              if (xs_v <= -max_tol) {
+                continue;
+              }
+              const double r_v = std::hypot(xs_v, ys_v);
+              if (r_v > keep_max_r) {
+                continue;
+              }
+
+              const auto gx = static_cast<int32_t>(std::floor(bx * inv_cell));
+              const auto gy = static_cast<int32_t>(std::floor(by * inv_cell));
+              lidar_grid_[ColKey{gx, gy}].emplace_back(bx, by);
+
+              if (xs_v > 1e-3) {
+                const double bearing_v = std::atan2(ys_v, xs_v);
+                const int bl = static_cast<int>(
+                  std::floor((bearing_v - angle_min) * inv_angle_inc));
+                if (bl >= 0 && bl < num_beams && r_v < lidar_beam_min_[bl]) {
+                  lidar_beam_min_[bl] = static_cast<float>(r_v);
+                }
+              }
+            }
+
+            // 逐个有效视觉柱检查是否已被单线激光覆盖
+            for (auto & entry : columns_) {
+              auto & col = entry.second;
+              if (col.count < cfg.min_points_per_cell) {
+                continue;
+              }
+              bool matched = false;
+              const double tol =
+                cfg.lidar_match_radius + cfg.lidar_match_range_scale * col.nearest;
+              if (tol > 0.0) {
+                const double cx_col = (static_cast<double>(entry.first.ix) + 0.5) * cfg.voxel_size;
+                const double cy_col = (static_cast<double>(entry.first.iy) + 0.5) * cfg.voxel_size;
+                const double tol_sq = tol * tol;
+                const auto gx = static_cast<int32_t>(std::floor(cx_col * inv_cell));
+                const auto gy = static_cast<int32_t>(std::floor(cy_col * inv_cell));
+                for (int32_t dx = -1; dx <= 1 && !matched; ++dx) {
+                  for (int32_t dy = -1; dy <= 1 && !matched; ++dy) {
+                    const auto it = lidar_grid_.find(ColKey{gx + dx, gy + dy});
+                    if (it == lidar_grid_.end()) {
+                      continue;
+                    }
+                    for (const auto & pt : it->second) {
+                      const double ddx = cx_col - pt.first;
+                      const double ddy = cy_col - pt.second;
+                      if (ddx * ddx + ddy * ddy <= tol_sq) {
+                        matched = true;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+              if (!matched && cfg.lidar_suppress_behind) {
+                const double center = col.bearing_sum / col.count;
+                const int cb = static_cast<int>(std::floor((center - angle_min) * inv_angle_inc));
+                if (cb >= 0 && cb < num_beams && std::isfinite(lidar_beam_min_[cb]) &&
+                  col.nearest >= static_cast<double>(lidar_beam_min_[cb]))
+                {
+                  matched = true;
+                }
+              }
+              if (matched) {
+                col.lidar_matched = true;
+                ++lidar_suppressed_columns;
+                const int slo = std::max(0, col.first);
+                const int shi = std::min(num_beams - 1, col.last);
+                for (int b = slo; b <= shi; ++b) {
+                  lidar_suppressed_beam_[b] = 1;
+                }
+              }
+            }
+            lidar_active = true;
+          } catch (const tf2::TransformException & ex) {
+            RCLCPP_WARN_THROTTLE(
+              this->get_logger(), *this->get_clock(), 3000,
+              "TF lookup %s <- %s for LiDAR filter failed: %s",
+              cfg.target_frame.c_str(), lidar_msg->header.frame_id.c_str(), ex.what());
+          }
+        }
+      }
+    }
+
+    auto isKeptColumn = [&](const Column & col) -> bool {
+        return col.count >= cfg.min_points_per_cell && !col.lidar_matched;
+      };
+
     auto hasEnoughNeighbors = [&](const ColKey & key) -> bool {
         if (cfg.min_neighbors_per_cell <= 0) {
           return true;
@@ -899,7 +1116,7 @@ private:
               continue;
             }
             const auto it = columns_.find(ColKey{key.ix + dx, key.iy + dy});
-            if (it != columns_.end() && it->second.count >= cfg.min_points_per_cell) {
+            if (it != columns_.end() && isKeptColumn(it->second)) {
               if (++valid_nbrs >= cfg.min_neighbors_per_cell) {
                 return true;
               }
@@ -912,7 +1129,7 @@ private:
     size_t obstacle_columns = 0;
     for (const auto & entry : columns_) {
       const auto & col = entry.second;
-      if (col.count < cfg.min_points_per_cell || !hasEnoughNeighbors(entry.first)) {
+      if (!isKeptColumn(col) || !hasEnoughNeighbors(entry.first)) {
         continue;
       }
       ++obstacle_columns;
@@ -930,11 +1147,11 @@ private:
       }
     }
 
-    // [6/6] 保留有效命中，仅在空地票数足够时将未知射线改为 +inf。
+    // [6/6] 保留有效命中，在空地票数足够或该射线仅见激光重合障碍时输出 +inf，确保视觉层旧低矮障碍能被及时清除。
     if (cfg.clear_free_space) {
       for (int b = 0; b < num_beams; ++b) {
         if (std::isnan(scan_msg.ranges[b]) &&
-          clear_votes_[b] >= cfg.min_ground_points_per_beam)
+          (clear_votes_[b] >= cfg.min_ground_points_per_beam || lidar_suppressed_beam_[b]))
         {
           scan_msg.ranges[b] = kInf;
         }
@@ -947,7 +1164,7 @@ private:
       cloud_xyz_.reserve(voxels_.size() * 3);
       for (const auto & [key, acc] : voxels_) {
         const ColKey ckey{key.ix, key.iy};
-        if (columns_.at(ckey).count < cfg.min_points_per_cell || !hasEnoughNeighbors(ckey)) {
+        if (!isKeptColumn(columns_.at(ckey)) || !hasEnoughNeighbors(ckey)) {
           continue;
         }
         const double inv_n = 1.0 / acc.count;
@@ -959,7 +1176,9 @@ private:
     }
 
     if (cfg.publish_markers && marker_pub_->get_subscription_count() > 0) {
-      publishRoiMarkers(msg->header.stamp, cfg, angle_min, angle_max, obstacle_columns);
+      publishRoiMarkers(
+        msg->header.stamp, cfg, angle_min, angle_max, obstacle_columns,
+        lidar_active, lidar_suppressed_columns);
     }
   }
 
@@ -1002,7 +1221,9 @@ private:
     const Params & cfg,
     double angle_min,
     double angle_max,
-    size_t obstacle_columns)
+    size_t obstacle_columns,
+    bool lidar_active,
+    size_t lidar_suppressed_columns)
   {
     visualization_msgs::msg::MarkerArray arr;
 
@@ -1063,13 +1284,22 @@ private:
     text.color.g = 1.0f;
     text.color.b = 0.2f;
     text.color.a = 0.95f;
-    char buf[192];
-    std::snprintf(
-      buf, sizeof(buf),
-      "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu",
-      cfg.min_obstacle_height, cfg.max_obstacle_height,
-      cfg.min_obstacle_distance, cfg.max_obstacle_distance,
-      obstacle_columns);
+    char buf[256];
+    if (lidar_active) {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu (LidarCut=%zu)",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns, lidar_suppressed_columns);
+    } else {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns);
+    }
     text.text = buf;
     arr.markers.push_back(text);
 
@@ -1096,8 +1326,15 @@ private:
   double last_cam_x_{0.0}, last_cam_y_{0.0}, last_cam_yaw_{0.0};
   uint64_t frame_counter_{0};
 
+  std::mutex lidar_mutex_;
+  sensor_msgs::msg::LaserScan::ConstSharedPtr latest_lidar_;
+  rclcpp::Time lidar_recv_time_{0, 0, RCL_ROS_TIME};
+
   // 复用的单帧处理缓存（减少高频回调下的堆内存分配开销）
   std::vector<int> clear_votes_;
+  std::vector<uint8_t> lidar_suppressed_beam_;
+  std::vector<float> lidar_beam_min_;
+  std::unordered_map<ColKey, std::vector<std::pair<double, double>>, ColKeyHash> lidar_grid_;
   std::array<double, 22> geometry_{};
   std::vector<Ray> rays_;
   std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash> voxels_;
@@ -1106,6 +1343,7 @@ private:
 
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr lidar_sub_;
   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr scan_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;

@@ -10,6 +10,7 @@
 - **零源码侵入解耦接入**：内置可选静态外参 TF 发布（`publish_camera_extrinsic_tf`），无需修改原机器人底盘/导航源码。
 - **三级抗飞点与孤岛去噪**：原始深度图 4 邻域深度跳变飞点滤除（`max_depth_jump_m`）+ 2D 垂直柱像素密度过滤（`min_points_per_cell`）+ 3×3 邻域连通孤岛柱滤除（`min_neighbors_per_cell`），在无硬件滤波的实车深度图上也能干净滤除浮空飞点，同时不会把 8~12 cm 矮障碍沿 Z 轴切碎漏检。
 - **体素物理张角连续投影**：按 2D 网格柱物理宽度展开连续水平射线区间，消除近中距实心障碍内部的 `+inf` 漏穿。
+- **激光辅助增量去重（方案 A）**：可选订阅单线激光 `/scan`（`enable_lidar_filter`），自动剔除已被激光覆盖的重合墙面/立柱及背后杂物，并在无近处低矮障碍时输出 `+inf` 清除视觉层旧残留；视觉层仅保留低矮/悬空增量障碍，激光断流或超时时自动回退全量视觉。
 - **空地清除**：每帧按射线统计有效远景点和符合方向限制的 `+inf` 像素。有效障碍命中优先。仅看到检测范围内的地面时输出 `NaN`，该射线不会清除旧障碍。
 - **全参数在线热调**：高度、距离、去噪、帧步长（`frame_stride`）、像素步长（`pixel_stride`）均支持 `ros2 param set` 实时生效，无需重启节点。
 
@@ -44,9 +45,10 @@ nav2_visual_obstacle/
   │        min_h + slope * d <= z <= max_obstacle_height ──► 障碍点（按 2D 柱统计，按需累计调试体素）
   │        min_ground_height <= z < min_h + slope * d    ──► 检测范围内的地面点（忽略）
   │        z < min_ground_height                         ──► 异常地下噪点（丢弃）
-  ├─ [4] 2D 柱密度过滤 + 3×3 邻域孤岛滤除 (min_points_per_cell / min_neighbors_per_cell)，按平均方位展开张角并覆盖实测射线，取柱内最近距离
-  ├─ [5] 有效命中优先，未命中且空地票数足够时输出 +inf，否则保留 NaN
-  └─ [6] 接入 Nav2 独立图层 visual_obstacle_layer（推荐仅接单源 visual_scan）
+  ├─ [4] 激光辅助去重 (enable_lidar_filter)：投影 `/scan` 剔除 2D 重合及激光后方视觉柱（断流自动回退全量）
+  ├─ [5] 2D 柱密度过滤 + 3×3 邻域孤岛滤除 (min_points_per_cell / min_neighbors_per_cell)，按平均方位展开张角并覆盖实测射线，取柱内最近距离
+  ├─ [6] 有效命中优先，未命中且空地票数足够或该射线仅见激光重合障碍时输出 +inf，否则保留 NaN
+  └─ [7] 接入 Nav2 独立图层 visual_obstacle_layer（推荐仅接单源 visual_scan）
            ├─ /visual_obstacle/scan    (LaserScan, visual_scan_frame, 标记 + 射线清除，Nav2 唯一输入)
            ├─ /visual_obstacle/points  (PointCloud2, base_footprint, 3D 调试点云，实车可关闭)
            └─ /visual_obstacle/markers (MarkerArray, RViz 扇形检测区可视化，按需发布)
@@ -60,6 +62,7 @@ nav2_visual_obstacle/
 | --- | --- | --- |
 | `/camera/depth/image_raw` | `sensor_msgs/msg/Image` | 深度图（自动识别 `16UC1` / `32FC1`） |
 | `/camera/depth/camera_info` | `sensor_msgs/msg/CameraInfo` | 相机内参（`fx, fy, cx, cy`） |
+| `/scan` | `sensor_msgs/msg/LaserScan` | 单线激光雷达扫描（可选，供 `enable_lidar_filter` 激光辅助去重） |
 
 ### 发布话题
 
@@ -117,6 +120,9 @@ ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
 | `min_neighbors_per_cell` | `1` | 3×3 邻域最少相邻有效障碍柱数（`0` 关闭，`1` 滤除单格浮空孤岛，`2` 更严格） |
 | `max_depth_jump_m` | `0.15` m | 原始深度图 4 邻域跳变飞点阈值（`<= 0` 关闭；需至少 2 个邻域像素深度差在 `max(阈值, 0.05×深度)` 内） |
 | `min_ground_points_per_beam` | `3` | 每条射线所需的远景点和有效 `+inf` 像素合计数下限（沿用原参数名） |
+| `enable_lidar_filter` | `true` | 激光辅助去重开关（剔除重合墙面/激光后方杂物；`/scan` 超时自动回退全量视觉） |
+| `lidar_match_radius` / `lidar_match_range_scale` | `0.20` m / `0.04` | 2D 激光匹配容差 `radius + scale × dist`（支持在线热调） |
+| `lidar_suppress_behind` | `true` | 同射线方向上，剔除位于激光命中之后的视觉障碍（`r_v >= r_l`） |
 
 在线热调示例（无需重启）：
 
