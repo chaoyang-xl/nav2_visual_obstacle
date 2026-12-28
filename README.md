@@ -8,7 +8,7 @@
 
 - **双深度编码自动识别**：自动兼容实车 `16UC1`（毫米，如奥比中光 Gemini 336L）与仿真 `32FC1`（米，Gazebo 深度相机）。
 - **零源码侵入解耦接入**：内置可选静态外参 TF 发布（`publish_camera_extrinsic_tf`），无需修改原机器人底盘/导航源码。
-- **2D 垂直柱体素去噪**：按水平网格柱 `(ix, iy)` 统计障碍像素密度，既能干净滤除孤立飞点，又不会把 8~11 cm 矮路沿沿 Z 轴切碎漏检。
+- **三级抗飞点与孤岛去噪**：原始深度图 4 邻域深度跳变飞点滤除（`max_depth_jump_m`）+ 2D 垂直柱像素密度过滤（`min_points_per_cell`）+ 3×3 邻域连通孤岛柱滤除（`min_neighbors_per_cell`），在无硬件滤波的实车深度图上也能干净滤除浮空飞点，同时不会把 8~12 cm 矮障碍沿 Z 轴切碎漏检。
 - **体素物理张角连续投影**：按 2D 网格柱物理宽度展开连续水平射线区间，消除近中距实心障碍内部的 `+inf` 漏穿。
 - **空地清除**：每帧按射线统计有效远景点和符合方向限制的 `+inf` 像素。有效障碍命中优先。仅看到检测范围内的地面时输出 `NaN`，该射线不会清除旧障碍。
 - **全参数在线热调**：高度、距离、去噪、帧步长（`frame_stride`）、像素步长（`pixel_stride`）均支持 `ros2 param set` 实时生效，无需重启节点。
@@ -37,14 +37,14 @@ nav2_visual_obstacle/
 ```text
 深度图 (/camera/depth/image_raw) + 相机内参 (/camera/depth/camera_info) + TF 树
   │
-  ├─ [1] 帧级/像素级降采样 (frame_stride / pixel_stride) & 编码解码 (16UC1 / 32FC1)
+  ├─ [1] 帧级/像素级降采样 (frame_stride / pixel_stride)、编码解码 (16UC1 / 32FC1) 与 4 邻域深度跳变飞点滤除 (max_depth_jump_m)
   ├─ [2] TF 反投影到地面坐标系 base_footprint (z = 0)，自动发布水平投影帧 visual_scan_frame
   ├─ [3] 高度四分区过滤 + 水平距离 [0.25, 6.00]m + 横向 |y| <= 4.00m 裁剪
   │        z > max_obstacle_height                       ──► 忽略（横梁/天花板）
   │        min_h + slope * d <= z <= max_obstacle_height ──► 障碍点（按 2D 柱统计，按需累计调试体素）
   │        min_ground_height <= z < min_h + slope * d    ──► 检测范围内的地面点（忽略）
   │        z < min_ground_height                         ──► 异常地下噪点（丢弃）
-  ├─ [4] 2D 柱去噪，按平均方位展开张角并覆盖实测射线，取柱内最近距离
+  ├─ [4] 2D 柱密度过滤 + 3×3 邻域孤岛滤除 (min_points_per_cell / min_neighbors_per_cell)，按平均方位展开张角并覆盖实测射线，取柱内最近距离
   ├─ [5] 有效命中优先，未命中且空地票数足够时输出 +inf，否则保留 NaN
   └─ [6] 接入 Nav2 独立图层 visual_obstacle_layer（推荐仅接单源 visual_scan）
            ├─ /visual_obstacle/scan    (LaserScan, visual_scan_frame, 标记 + 射线清除，Nav2 唯一输入)
@@ -113,7 +113,9 @@ ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
 | `min_obstacle_distance` / `max_obstacle_distance` | `0.25` / `6.00` m | 水平检测距离范围（相对相机地面投影点；真机若远距噪点大可收紧至 `2.5~3.5 m`） |
 | `frame_stride` | `1` | 帧采样步长（`1` = 逐帧处理；`2`/`3` = 每 2/3 帧处理 1 帧，按硬件负载调节） |
 | `pixel_stride` | `2` | 像素降采样步长（`2` 表示每 2×2 采 1 点） |
-| `min_points_per_cell` | `4` | 2D 垂直柱内最少障碍像素数（过滤孤立飞点） |
+| `min_points_per_cell` | `4` | 2D 垂直柱内最少障碍像素数（过滤孤立飞点，实车噪点多时可调至 `6~10`） |
+| `min_neighbors_per_cell` | `1` | 3×3 邻域最少相邻有效障碍柱数（`0` 关闭，`1` 滤除单格浮空孤岛，`2` 更严格） |
+| `max_depth_jump_m` | `0.15` m | 原始深度图 4 邻域跳变飞点阈值（`<= 0` 关闭；需至少 2 个邻域像素深度差在 `max(阈值, 0.05×深度)` 内） |
 | `min_ground_points_per_beam` | `3` | 每条射线所需的远景点和有效 `+inf` 像素合计数下限（沿用原参数名） |
 
 在线热调示例（无需重启）：

@@ -160,6 +160,8 @@ struct Params
   double roi_right_ratio{1.0};                          // 图像有效区域右边界比例 [0, 1]
   double voxel_size{0.05};                              // 体素网格边长（m，建议与代价地图分辨率一致）
   int min_points_per_cell{4};                           // 单个 (ix, iy) 垂直柱内最少像素数（过滤孤立飞点）
+  int min_neighbors_per_cell{1};                        // 3×3 邻域内至少需要的相邻有效障碍柱数（0=关闭，1=滤除单格浮空孤岛）
+  double max_depth_jump_m{0.15};                        // 深度跳变飞点阈值（m，<=0关闭；与4邻域跳变超过该值且支持不足则丢弃）
   int min_ground_points_per_beam{3};                    // 每条射线所需最少远景和有效 +inf 票数
 
   // 虚拟 2D LaserScan 输出参数
@@ -218,12 +220,14 @@ public:
     RCLCPP_INFO(
       this->get_logger(),
       "depth_obstacle_node started | depth=%s info=%s -> scan=%s points=%s | "
-      "height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm frame_stride=%d pixel_stride=%d voxel=%.3fm min_pts=%d",
+      "height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm frame_stride=%d pixel_stride=%d "
+      "voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm",
       depth_topic.c_str(), info_topic.c_str(), scan_topic.c_str(), cloud_topic.c_str(),
       params_.min_obstacle_height, params_.max_obstacle_height,
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.frame_stride, params_.pixel_stride,
-      params_.voxel_size, params_.min_points_per_cell);
+      params_.voxel_size, params_.min_points_per_cell,
+      params_.min_neighbors_per_cell, params_.max_depth_jump_m);
   }
 
 private:
@@ -294,6 +298,10 @@ private:
     params_.voxel_size = this->declare_parameter<double>("voxel_size", params_.voxel_size);
     params_.min_points_per_cell = this->declare_parameter<int>(
       "min_points_per_cell", params_.min_points_per_cell);
+    params_.min_neighbors_per_cell = this->declare_parameter<int>(
+      "min_neighbors_per_cell", params_.min_neighbors_per_cell);
+    params_.max_depth_jump_m = this->declare_parameter<double>(
+      "max_depth_jump_m", params_.max_depth_jump_m);
     params_.min_ground_points_per_beam = this->declare_parameter<int>(
       "min_ground_points_per_beam", params_.min_ground_points_per_beam);
 
@@ -375,6 +383,10 @@ private:
         next.voxel_size = p.as_double();
       } else if (name == "min_points_per_cell") {
         next.min_points_per_cell = static_cast<int>(p.as_int());
+      } else if (name == "min_neighbors_per_cell") {
+        next.min_neighbors_per_cell = static_cast<int>(p.as_int());
+      } else if (name == "max_depth_jump_m") {
+        next.max_depth_jump_m = p.as_double();
       } else if (name == "min_ground_points_per_beam") {
         next.min_ground_points_per_beam = static_cast<int>(p.as_int());
       } else if (name == "scan_angle_increment_deg") {
@@ -410,12 +422,13 @@ private:
     }
     if (next.frame_stride < 1 || next.pixel_stride < 1 ||
       next.voxel_size <= 0.005 || next.min_points_per_cell < 1 ||
-      next.min_ground_points_per_beam < 1)
+      next.min_ground_points_per_beam < 1 || next.min_neighbors_per_cell < 0 ||
+      next.min_neighbors_per_cell > 8 || next.max_depth_jump_m < 0.0)
     {
       result.successful = false;
       result.reason =
-        "frame_stride>=1, pixel_stride>=1, voxel_size>0.005, "
-        "min_points_per_cell>=1, min_ground_points_per_beam>=1 required";
+        "frame_stride>=1, pixel_stride>=1, voxel_size>0.005, min_points_per_cell>=1, "
+        "min_ground_points_per_beam>=1, min_neighbors_per_cell in [0,8], max_depth_jump_m>=0 required";
       return result;
     }
     if (next.min_depth_raw < 0.0 || next.min_depth_raw >= next.max_depth_raw) {
@@ -454,11 +467,12 @@ private:
     RCLCPP_INFO(
       this->get_logger(),
       "Updated params: height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm "
-      "slope=%.4f voxel=%.3fm min_pts=%d frame_stride=%d pixel_stride=%d",
+      "slope=%.4f voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm frame_stride=%d pixel_stride=%d",
       params_.min_obstacle_height, params_.max_obstacle_height,
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.ground_slope_tolerance,
       params_.voxel_size, params_.min_points_per_cell,
+      params_.min_neighbors_per_cell, params_.max_depth_jump_m,
       params_.frame_stride, params_.pixel_stride);
     return result;
   }
@@ -783,6 +797,38 @@ private:
         if (depth_m < cfg.min_depth_raw) {
           continue;
         }
+        // 深度图 4 邻域跳变飞点滤除：要求至少 2 个邻域像素有效且与当前深度接近
+        if (cfg.max_depth_jump_m > 0.0 && u > 0 && u + 1 < msg->width &&
+          v > 0 && v + 1 < msg->height)
+        {
+          const double tol = std::max(cfg.max_depth_jump_m, 0.05 * depth_m);
+          auto checkNbr = [&](uint32_t nu, uint32_t nv) -> bool {
+              const uint8_t * nr = data_ptr + static_cast<size_t>(nv) * row_step;
+              double nd = 0.0;
+              if (is_16u) {
+                uint16_t nraw = 0;
+                std::memcpy(
+                  &nraw, nr + static_cast<size_t>(nu) * sizeof(uint16_t), sizeof(uint16_t));
+                if (nraw == 0) {
+                  return false;
+                }
+                nd = static_cast<double>(nraw) * cfg.depth_unit_scale;
+              } else {
+                float nraw = 0.0f;
+                std::memcpy(&nraw, nr + static_cast<size_t>(nu) * sizeof(float), sizeof(float));
+                if (!(nraw > 0.0f) || std::isinf(nraw)) {
+                  return false;
+                }
+                nd = nraw;
+              }
+              return std::abs(nd - depth_m) <= tol;
+            };
+          const int agree = (checkNbr(u - 1, v) ? 1 : 0) + (checkNbr(u + 1, v) ? 1 : 0) +
+            (checkNbr(u, v - 1) ? 1 : 0) + (checkNbr(u, v + 1) ? 1 : 0);
+          if (agree < 2) {
+            continue;
+          }
+        }
         const double z = ray.dz * depth_m + tz;
         // 所有有限深度（含超量程远景）都必须先通过高度边界检查。
         if (z < cfg.min_ground_height || z > cfg.max_obstacle_height) {
@@ -842,10 +888,31 @@ private:
       std::max(cfg.scan_range_max, cfg.max_obstacle_distance + 2.0));
     scan_msg.ranges.assign(static_cast<size_t>(num_beams), kNan);
 
+    auto hasEnoughNeighbors = [&](const ColKey & key) -> bool {
+        if (cfg.min_neighbors_per_cell <= 0) {
+          return true;
+        }
+        int valid_nbrs = 0;
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+          for (int32_t dy = -1; dy <= 1; ++dy) {
+            if (dx == 0 && dy == 0) {
+              continue;
+            }
+            const auto it = columns_.find(ColKey{key.ix + dx, key.iy + dy});
+            if (it != columns_.end() && it->second.count >= cfg.min_points_per_cell) {
+              if (++valid_nbrs >= cfg.min_neighbors_per_cell) {
+                return true;
+              }
+            }
+          }
+        }
+        return false;
+      };
+
     size_t obstacle_columns = 0;
     for (const auto & entry : columns_) {
       const auto & col = entry.second;
-      if (col.count < cfg.min_points_per_cell) {
+      if (col.count < cfg.min_points_per_cell || !hasEnoughNeighbors(entry.first)) {
         continue;
       }
       ++obstacle_columns;
@@ -879,7 +946,8 @@ private:
       cloud_xyz_.clear();
       cloud_xyz_.reserve(voxels_.size() * 3);
       for (const auto & [key, acc] : voxels_) {
-        if (columns_.at(ColKey{key.ix, key.iy}).count < cfg.min_points_per_cell) {
+        const ColKey ckey{key.ix, key.iy};
+        if (columns_.at(ckey).count < cfg.min_points_per_cell || !hasEnoughNeighbors(ckey)) {
           continue;
         }
         const double inv_n = 1.0 / acc.count;
