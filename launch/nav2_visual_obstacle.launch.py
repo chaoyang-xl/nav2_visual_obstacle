@@ -9,7 +9,7 @@ from launch_ros.actions import Node
 
 def generate_launch_description():
     pkg_share = get_package_share_directory('nav2_visual_obstacle')
-    default_params = os.path.join(pkg_share, 'config', 'visual_obstacle_params.yaml')
+    default_params = os.path.join(pkg_share, 'config', 'visual_obstacle_sim_params.yaml')
 
     use_sim_time_arg = DeclareLaunchArgument(
         'use_sim_time',
@@ -19,7 +19,7 @@ def generate_launch_description():
     params_file_arg = DeclareLaunchArgument(
         'params_file',
         default_value=default_params,
-        description='视觉避障节点参数 YAML 文件路径',
+        description='视觉避障节点参数 YAML 文件路径（默认仿真配置；真机可传入 visual_obstacle_real_params.yaml）',
     )
 
     depth_obstacle_node = Node(

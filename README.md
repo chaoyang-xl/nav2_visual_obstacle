@@ -8,6 +8,7 @@
 
 - **双深度编码自动识别**：自动兼容实车 `16UC1`（毫米，如奥比中光 Gemini 336L）与仿真 `32FC1`（米，Gazebo 深度相机）。
 - **零源码侵入解耦接入**：内置可选静态外参 TF 发布（`publish_camera_extrinsic_tf`），无需修改原机器人底盘/导航源码。
+- **受约束地面平面拟合（自适应零点）**：可选启用 `enable_ground_plane_fit`，在 TF 地面先验带内做快速 RANSAC + 最小二乘平面拟合与 EMA 平滑，严格限制法向倾角（`≤ 5°`）和原点偏移（`|z0| ≤ 0.08 m`），自动吸收实车外参 Z 偏差与底盘微倾，内点不足时安全回退，绝不误拟合墙面/桌面。
 - **三级抗飞点与孤岛去噪**：原始深度图 4 邻域深度跳变飞点滤除（`max_depth_jump_m`）+ 2D 垂直柱像素密度过滤（`min_points_per_cell`）+ 3×3 邻域连通孤岛柱滤除（`min_neighbors_per_cell`），在无硬件滤波的实车深度图上也能干净滤除浮空飞点，同时不会把 8~12 cm 矮障碍沿 Z 轴切碎漏检。
 - **体素物理张角连续投影**：按 2D 网格柱物理宽度展开连续水平射线区间，消除近中距实心障碍内部的 `+inf` 漏穿。
 - **激光辅助增量去重（方案 A）**：可选订阅单线激光 `/scan`（`enable_lidar_filter`），自动剔除已被激光覆盖的重合墙面/立柱及背后杂物，并在无近处低矮障碍时输出 `+inf` 清除视觉层旧残留；视觉层仅保留低矮/悬空增量障碍，激光断流或超时时自动回退全量视觉。
@@ -23,7 +24,8 @@ nav2_visual_obstacle/
 ├── README.md
 ├── package.xml
 ├── config/
-│   └── visual_obstacle_params.yaml      # 全量参数配置文件
+│   ├── visual_obstacle_real_params.yaml # 真机测试参数配置（MoveBot + Gemini 336L 16UC1，实车调优版）
+│   └── visual_obstacle_sim_params.yaml  # 仿真参数配置（Gazebo 32FC1，默认启动配置）
 ├── imgs/
 │   ├── Nav2_Distance.png                # 视觉检测与 Nav2 距离范围
 │   └── Nav2_Height.png                  # 障碍高度与地面过滤
@@ -39,8 +41,8 @@ nav2_visual_obstacle/
 深度图 (/camera/depth/image_raw) + 相机内参 (/camera/depth/camera_info) + TF 树
   │
   ├─ [1] 帧级/像素级降采样 (frame_stride / pixel_stride)、编码解码 (16UC1 / 32FC1) 与 4 邻域深度跳变飞点滤除 (max_depth_jump_m)
-  ├─ [2] TF 反投影到地面坐标系 base_footprint (z = 0)，自动发布水平投影帧 visual_scan_frame
-  ├─ [3] 高度四分区过滤 + 水平距离 [0.25, 6.00]m + 横向 |y| <= 4.00m 裁剪
+  ├─ [2] TF 反投影到地面坐标系 base_footprint (z = 0)，自动发布水平投影帧 visual_scan_frame；可选执行受约束地面平面拟合 (enable_ground_plane_fit) 更新地面零点 h = n·p + d
+  ├─ [3] 相对拟合地面的高度四分区过滤 + 水平距离 [0.25, 6.00]m + 横向 |y| <= 4.00m 裁剪
   │        z > max_obstacle_height                       ──► 忽略（横梁/天花板）
   │        min_h + slope * d <= z <= max_obstacle_height ──► 障碍点（按 2D 柱统计，按需累计调试体素）
   │        min_ground_height <= z < min_h + slope * d    ──► 检测范围内的地面点（忽略）
@@ -92,20 +94,21 @@ source install/setup.bash
 启动节点：
 
 ```bash
-# 实车运行（使用系统时钟）
-ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py
+# 1. 真机测试运行（MoveBot + Orbbec Gemini 336L，自动发布解耦相机外参 TF）
+ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
+  params_file:=$(ros2 pkg prefix nav2_visual_obstacle)/share/nav2_visual_obstacle/config/visual_obstacle_real_params.yaml
 
-# Gazebo 仿真运行
+# 2. Gazebo 仿真运行（默认加载 visual_obstacle_sim_params.yaml）
 ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py use_sim_time:=true
 
-# 指定自定义参数文件
+# 3. 指定自定义参数文件
 ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
   params_file:=/path/to/your_params.yaml
 ```
 
 ## 常用参数与在线热调
 
-完整参数与中文说明见 [`config/visual_obstacle_params.yaml`](config/visual_obstacle_params.yaml)。常用参数：
+完整参数与中文说明见 [`config/visual_obstacle_real_params.yaml`](config/visual_obstacle_real_params.yaml)（真机）与 [`config/visual_obstacle_sim_params.yaml`](config/visual_obstacle_sim_params.yaml)（仿真）。常用参数：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -113,6 +116,8 @@ ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
 | `min_obstacle_height` | `0.06` m | 最小障碍高度（低于视为地面/地垫忽略） |
 | `max_obstacle_height` | `1.20` m | 最大障碍高度（建议设为整车高度 + 10~15 cm） |
 | `ground_slope_tolerance` | `0.005` | 随距离放宽的地面坡度/俯仰误差补偿（有效下限 = `min_h + slope * d`） |
+| `enable_ground_plane_fit` | `true` | 受约束地面平面拟合开关（自动吸收地板高度与倾角偏移；`false` 退回固定 `z=0`） |
+| `ground_fit_max_tilt_deg` / `ground_fit_max_offset_m` | `5.0`° / `0.08` m | 地面拟合最大允许倾角与原点高度偏移硬约束（防止误拟合墙面/桌面） |
 | `min_obstacle_distance` / `max_obstacle_distance` | `0.25` / `6.00` m | 水平检测距离范围（相对相机地面投影点；真机若远距噪点大可收紧至 `2.5~3.5 m`） |
 | `frame_stride` | `1` | 帧采样步长（`1` = 逐帧处理；`2`/`3` = 每 2/3 帧处理 1 帧，按硬件负载调节） |
 | `pixel_stride` | `2` | 像素降采样步长（`2` 表示每 2×2 采 1 点） |
@@ -121,14 +126,16 @@ ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
 | `max_depth_jump_m` | `0.15` m | 原始深度图 4 邻域跳变飞点阈值（`0.0` 关闭；需至少 2 个邻域像素深度差在 `max(阈值, 0.05×深度)` 内） |
 | `min_ground_points_per_beam` | `3` | 每条射线所需的远景点和有效 `+inf` 像素合计数下限（沿用原参数名） |
 | `enable_lidar_filter` | `true` | 激光辅助去重开关（剔除重合墙面/激光后方杂物；`/scan` 超时自动回退全量视觉） |
-| `lidar_scan_topic` / `lidar_max_age_sec` | `"/scan"` / `1.0` s | 单线激光话题与有效时效（超时自动回退全量视觉输出） |
+| `lidar_scan_topic` / `lidar_max_age_sec` | `"/scan"` / `1.5` s | 单线激光话题与有效时效（超时自动回退全量视觉输出） |
+| `lidar_use_best_effort_qos` | `false` | `/scan` 订阅 QoS：`false` = `RELIABLE`（匹配实车 LSLiDAR 与仿真，防止高负载丢包断流）；第三方雷达仅发 `BEST_EFFORT` 时改为 `true` |
 | `lidar_match_radius` / `lidar_match_range_scale` | `0.20` m / `0.04` | 2D 激光匹配容差 `radius + scale × dist`（支持在线热调） |
 | `lidar_suppress_behind` | `true` | 同射线方向上，剔除位于激光命中之后的视觉障碍（`r_v >= r_l`） |
 
 在线热调示例（无需重启）：
 
 ```bash
-# 调高地面过滤门槛 / 坡度补偿
+# 开关受约束地面平面拟合 / 调高地面过滤门槛与坡度补偿
+ros2 param set /depth_obstacle_node enable_ground_plane_fit true
 ros2 param set /depth_obstacle_node min_obstacle_height 0.10
 ros2 param set /depth_obstacle_node ground_slope_tolerance 0.015
 # 开关两道抗飞点滤波（设为 0 关闭）
@@ -221,9 +228,9 @@ visual_obstacle_layer:
 | 局部视觉射线清除 | 0.25–6.50 m | 相机地面投影点 |
 | 全局视觉射线清除 | 0.25–8.00 m | 相机地面投影点 |
 
-### 1. `visual_obstacle_params.yaml`（发送端：7 个距离参数）
+### 1. 节点参数文件（发送端：7 个距离参数）
 
-这里所有水平距离均以**车头相机（`visual_scan_frame`）**为起点（对应 [`config/visual_obstacle_params.yaml`](config/visual_obstacle_params.yaml)）：
+这里所有水平距离均以**车头相机（`visual_scan_frame`）**为起点（对应 [`config/visual_obstacle_real_params.yaml`](config/visual_obstacle_real_params.yaml) / [`config/visual_obstacle_sim_params.yaml`](config/visual_obstacle_sim_params.yaml)）：
 
 1. **`min_depth_raw: 0.20`**（相机原始光轴深度下限）
    - **作用**：滤掉深度相机硬件近距盲区里的乱码像素（`< 0.20 m` 直接丢弃）。
@@ -275,43 +282,76 @@ visual_obstacle_layer:
      - **`清扫 8.0 > 标障 6.0`**：清扫半径比标障多出 `2.0 m`（且 `< scan_range_max = 10.0 m`），保证小车就算略微后退，之前标在远处的旧障碍也能被清干净，不留残影。
 
 
-## 实车部署检查清单
+## 真机完整部署流程（MoveBot · 香橙派 RK3588 · ROS 2 Humble）
 
-1. 核对相机驱动发布的深度图话题与内参话题，更新 `depth_image_topic` 与 `camera_info_topic`。
-2. 运行 `ros2 run tf2_ros tf2_echo laser_link camera_link` 检查外参 TF：
-   - 若原工程尚未发布，将 `publish_camera_extrinsic_tf` 设为 `true` 并填入标定外参；
-   - 若原工程已发布，保持 `false` 避免重复广播冲突。
-3. 若相机驱动以 30 Hz 运行且机载算力紧张，可将 `frame_stride` 设为 `2` 或 `3`（或直接在相机驱动中设为 10~15 Hz）。
-4. 临时回退纯激光模式：将 `nav2_params.yaml` 中两处 `visual_obstacle_layer.enabled` 设为 `false` 即可。
+以下为在实车上**零源码侵入**部署并验收的完整流程（以 MoveBot + Orbbec Gemini 336L + LSLiDAR M10P 为例）：
+
+### 1. 独立工作空间编译（不侵入原车 `~/movebot_ws/src/`）
+
+```bash
+mkdir -p ~/visual_avoidance_ws/src
+# 将 nav2_visual_obstacle 放入 ~/visual_avoidance_ws/src/
+source /opt/ros/humble/setup.bash
+cd ~/visual_avoidance_ws
+colcon build --symlink-install --packages-select nav2_visual_obstacle
+source install/setup.bash
+```
+
+### 2. 相机驱动开启硬件去噪过滤（Orbbec Gemini 336L 强烈推荐）
+
+开启 Gemini 336L 内置硬件去噪过滤可**零掉帧、零额外板端 CPU**，实测可减少 **30% ~ 44%** 的视觉冗余柱并显著压制双目远端飞点：
+
+- **方式 A：持久化写入相机启动脚本（推荐，重启生效）**
+  1. 先备份原启动脚本：
+     ```bash
+     cp ~/movebot_ws/scripts/start_rgbd.sh ~/movebot_ws/scripts/start_rgbd.sh.bak_before_hw_filter
+     ```
+  2. 在 `orbbec_camera` 的 `gemini_330_series.launch.py` 启动参数中追加：
+     ```bash
+     enable_hardware_noise_removal_filter:=true
+     ```
+- **方式 B：运行期在线热开关（无需重启相机）**
+  ```bash
+  ros2 service call /camera/set_filter orbbec_camera_msgs/srv/SetFilter \
+    "{filter_name: 'HardwareNoiseRemovalFilter', filter_enable: true, filter_param: [0.2]}"
+  ```
+  > 若未开启硬件去噪，建议将 `min_points_per_cell` 从 `6` 适当调高至 `8`。
+
+### 3. 解耦外参 TF 与真机参数启动
+
+真机直接使用仓库自带的 [`config/visual_obstacle_real_params.yaml`](config/visual_obstacle_real_params.yaml)（已启用 `publish_camera_extrinsic_tf: true` 自动发布 `laser_link -> camera_link`，**免改原车 `robot_tf.yaml`**；如原车已发该 TF 则改为 `false` 避免冲突）：
+
+```bash
+export ROS_DOMAIN_ID=0
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ros2 launch nav2_visual_obstacle nav2_visual_obstacle.launch.py \
+  params_file:=$(ros2 pkg prefix nav2_visual_obstacle)/share/nav2_visual_obstacle/config/visual_obstacle_real_params.yaml
+```
+
+### 4. Nav2 代价地图接入与协同调优
+
+1. 先备份原车 `nav2_params.yaml`：
+   ```bash
+   cp ~/movebot_ws/src/movebot_nav/config/nav2_params.yaml \
+      ~/movebot_ws/src/movebot_nav/config/nav2_params.yaml.bak_before_visual
+   ```
+2. 按上文「接入 Nav2 代价地图配置示例」将 `visual_obstacle_layer` 加入 `local_costmap` 与 `global_costmap`（置于 `inflation_layer` 之前）。
+3. **重启 Nav2 安全守则**：若开发机通过跨版本 ROS 2（如本机 Jazzy 连板端 Humble）开着 `rviz2`，**重启板端 Nav2 前务必先关闭本机 `rviz2`**，防止跨版本 DDS 拖卡生命周期切换。
+4. **控制器协同调优建议**：对于角速度受限（如 `max_vel_theta: 0.20`）的大转弯半径底盘，建议将 `RotationShimController.angular_dist_threshold` 调至 `0.45 rad`、`angular_disengage_threshold` 调至 `0.25 rad`，让车辆在离近距矮障 `> 1.5 m` 时提前原地转正绕行方向，避免大弧度切弯冲进盲区触发 `ClearEntireCostmap`。
+
+### 5. 跨机 Wi-Fi / RViz2 调试与上线验收
+
+- **2.4 GHz 弱信号 Wi-Fi 排障**：若本机 RViz2 卡顿或 ping 延迟偏高，取消勾选大流量话题（`/global_costmap/costmap`、`/camera/...`），仅保留 `/map`、`/scan`、`/local_costmap/costmap`、`/visual_obstacle/scan`、`/plan` 即可恢复流畅；
+- **验收要点**：确认 `/visual_obstacle/scan` 稳定约 `10 Hz`、HUD `Gnd` 地面偏移正常跟踪、空旷地板无误报、放低矮纸箱/椅子能稳定在 `local_costmap` 标出并绕行；
+- **一键回滚纯激光**：临时关闭只需把 `nav2_params.yaml` 两处 `visual_obstacle_layer.enabled` 设为 `false`；彻底还原只需用 `.bak_before_visual` 与 `.bak_before_hw_filter` 覆盖恢复、关闭相机硬件过滤并停掉视觉节点后重启 Nav2。
 
 ### 实车调优参考参数（MoveBot + Orbbec Gemini 336L 实测）
 
-在香橙派 5 Plus（RK3588，ROS 2 Humble）+ 奥比中光 Gemini 336L（`640×480 @ 10 Hz`、`16UC1`、`depth_registration:=true`，相机自带硬件/空间/时域滤波均关闭）+ LSLiDAR M10P 实车调试中，相比默认 [`config/visual_obstacle_params.yaml`](config/visual_obstacle_params.yaml) 仅需覆盖以下 4 项即可稳定消除近距地板误报与双目浮空飞点（其余保持仓库默认，含两道抗飞点滤波与方案 A 激光去重）：
+在香橙派 5 Plus（RK3588，ROS 2 Humble）+ 奥比中光 Gemini 336L（`640×480 @ 10 Hz`、`16UC1`、`depth_registration:=true`）+ LSLiDAR M10P 实车调试中，本分支已直接提供独立的真机配置 [`config/visual_obstacle_real_params.yaml`](config/visual_obstacle_real_params.yaml) 与仿真配置 [`config/visual_obstacle_sim_params.yaml`](config/visual_obstacle_sim_params.yaml)：
 
-```yaml
-depth_obstacle_node:
-  ros__parameters:
-    # 1. 原车未发布 laser_link -> camera_link 时开启，自动补发静态外参 TF
-    publish_camera_extrinsic_tf: true
-
-    # 2. 实车实测地板点云整体抬升约 +2.3 cm，提高高度下限与坡度容差留足余量
-    #    （若已修正外参 Z 归零，可尝试回调至 0.07 ~ 0.08 m）
-    min_obstacle_height: 0.10
-    ground_slope_tolerance: 0.015
-
-    # 3. 相机未开硬件滤波时提高单柱最少像素门槛，压制近距飞点
-    #    （若在相机驱动开启 enable_hardware_noise_removal_filter:=true，可尝试回调至 4 ~ 6）
-    min_points_per_cell: 8
-
-    # 以下与仓库默认一致（列此便于对照）
-    min_neighbors_per_cell: 1
-    max_depth_jump_m: 0.15
-    enable_lidar_filter: true
-    lidar_scan_topic: "/scan"
-    lidar_match_radius: 0.20
-    lidar_match_range_scale: 0.04
-    lidar_suppress_behind: true
-    lidar_max_age_sec: 1.0
-```
-
-- **实测表现**：满帧率 **`10 Hz`** 输出，RK3588 单核 CPU 占用约 **`12~19%`**；稳定检出 `12~16 cm` 低矮纸箱与 `~75 cm` 悬挑桌沿，静止及直行 `0.25~1.5 m` 近距噪点基本清零，且开启方案 A 后可剔除 97% 以上的激光重合墙面与杂物柱。
+- **真机 vs 仿真核心差异**：
+  - `publish_camera_extrinsic_tf`：真机 `true`（自动补发 `laser_link -> camera_link` 外参 TF），仿真 `false`；
+  - `min_points_per_cell`：真机配合相机硬件去噪（`enable_hardware_noise_removal_filter:=true`）推荐 **`6`**（未开硬件滤波时可调至 `8`），仿真 **`4`**；
+  - 两者均启用受约束地面平面拟合（`enable_ground_plane_fit: true`，`min_obstacle_height: 0.06`、`ground_slope_tolerance: 0.005`，自动吸收实车 `-4.8 cm ~ +2.3 cm` 地板起伏，零地板误报）与方案 A 激光去重（`lidar_use_best_effort_qos: false` 强制 `RELIABLE` 防断流、`lidar_max_age_sec: 1.5`）。
+- **分支选择建议**：若实车场景存在大量**近距悬空障碍**（如高于 `0.55 m` 的椅背/桌面，抵近 `< 1 m` 走出相机上视场时 2D 障碍层下方 `+inf` 射线会误擦上方障碍），建议切换至 **`feat/VoxelLayer` 分支（3D 体素层双稀疏源版）**。
+- **实测表现**：满帧率 **`10 Hz`** 输出，RK3588 单核 CPU 占用约 **`16 ~ 17%`**；开启方案 A 后可剔除 97% 以上的激光重合墙面与杂物柱。

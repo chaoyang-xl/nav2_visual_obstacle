@@ -137,11 +137,20 @@ struct Params
   std::vector<double> camera_xyz{0.042936580, 0.055750330, -0.087401301};
   std::vector<double> camera_rpy{-0.002016586, 0.026141056, -0.005177480};
 
-  // 高度过滤参数（相对 target_frame 地面 z = 0.0 m）
+  // 高度过滤参数（相对 target_frame 地面 z = 0.0 m；启用地面平面拟合后相对拟合地面 h = 0.0 m）
   double min_obstacle_height{0.06};                     // 最小障碍高度（低于视为地面/地垫忽略）
   double max_obstacle_height{1.20};                     // 最大障碍高度（高于视为高空横梁/天花板忽略）
   double ground_slope_tolerance{0.005};                 // 随距离递增的地面坡度/俯仰角误差补偿系数（m/m）
   double min_ground_height{-0.20};                      // 有限深度点的最低有效高度（含远景）
+
+  // 受约束地面平面拟合参数（仅替换地面零点 z=0，带 TF 先验约束与内点不足自动回退）
+  bool enable_ground_plane_fit{true};                   // 是否启用受约束地面平面拟合（false 退回固定 TF z=0）
+  double ground_fit_band_m{0.15};                       // 候选地面点的 TF 高度先验带 |z| <= band（m）
+  double ground_fit_max_tilt_deg{5.0};                  // 允许拟合地面相对水平面的最大倾角（度），防止误拟合墙面/斜坡
+  double ground_fit_max_offset_m{0.08};                 // 允许拟合地面在车体原点处的最大高度偏移 |z0|（m），防止误拟合桌面/箱顶
+  double ground_fit_inlier_threshold{0.025};            // RANSAC 内点判定距离阈值（m）
+  int ground_fit_min_inliers{150};                      // 接受新平面所需的最少降采样内点数（不足时沿用平滑平面/回退 z=0）
+  double ground_fit_smoothing_alpha{0.25};              // 帧间 EMA 平滑系数 (0, 1]，越大响应越快、越小越稳
 
   // 距离与视场角过滤参数（水平距离相对相机地面投影点）
   double min_obstacle_distance{0.25};                   // 最小检测水平距离（m）
@@ -175,10 +184,11 @@ struct Params
   // 激光辅助去重参数（方案 A：剔除已被单线激光扫到的重合障碍，视觉仅作增量补充）
   bool enable_lidar_filter{true};                       // 是否启用激光辅助去重（激光断流或超时时自动回退全量视觉）
   std::string lidar_scan_topic{"/scan"};                // 单线激光雷达话题
+  bool lidar_use_best_effort_qos{false};                // 激光订阅 QoS：false=RELIABLE（匹配实车 LSLiDAR 与仿真，防高负载丢包）；true=BEST_EFFORT
   double lidar_match_radius{0.20};                      // 2D 欧氏匹配基础半径（m）
   double lidar_match_range_scale{0.04};                 // 随距离放宽的匹配容差系数（tol = radius + scale * dist）
   bool lidar_suppress_behind{true};                     // 同射线方向上，若视觉障碍位于激光命中之后（r_v >= r_l）也一并剔除
-  double lidar_max_age_sec{1.0};                        // 激光数据最大有效时效（秒），超时自动回退全量视觉
+  double lidar_max_age_sec{1.5};                        // 激光数据最大有效时效（秒），超时自动回退全量视觉
 
   // 深度单位缩放、调试话题与 TF 超时参数
   double depth_unit_scale{0.001};                       // 16UC1 深度缩放因子（毫米转米为 0.001）
@@ -220,8 +230,11 @@ public:
       depth_topic, sub_qos,
       std::bind(&DepthObstacleNode::depthCallback, this, std::placeholders::_1));
 
-    // 激光订阅使用 BEST_EFFORT，同时兼容 RELIABLE（如实车 LSLiDAR）与 BEST_EFFORT（SensorDataQoS）发布端
-    auto lidar_qos = rclcpp::QoS(rclcpp::KeepLast(5)).best_effort();
+    // 激光订阅默认使用 RELIABLE（匹配实车 LSLiDAR 与仿真，避免高负载下 BEST_EFFORT 丢包断流）；
+    // 若接入仅发布 BEST_EFFORT 的第三方雷达驱动，可将 lidar_use_best_effort_qos 设为 true
+    auto lidar_qos = params_.lidar_use_best_effort_qos ?
+      rclcpp::SensorDataQoS() :
+      rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
     lidar_sub_ = this->create_subscription<sensor_msgs::msg::LaserScan>(
       params_.lidar_scan_topic, lidar_qos,
       std::bind(&DepthObstacleNode::lidarCallback, this, std::placeholders::_1));
@@ -237,14 +250,16 @@ public:
     RCLCPP_INFO(
       this->get_logger(),
       "depth_obstacle_node started | depth=%s info=%s lidar=%s(filter=%s,r=%.2f+%.2f*d,behind=%s) -> scan=%s points=%s | "
-      "height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm frame_stride=%d pixel_stride=%d "
-      "voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm",
+      "height=[%.3f, %.3f]m gnd_fit=%s(band=%.2fm,tilt<=%.1fdeg,off<=%.2fm) dist=[%.2f, %.2f]m lateral=+-%.2fm "
+      "frame_stride=%d pixel_stride=%d voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm",
       depth_topic.c_str(), info_topic.c_str(), params_.lidar_scan_topic.c_str(),
       params_.enable_lidar_filter ? "on" : "off",
       params_.lidar_match_radius, params_.lidar_match_range_scale,
       params_.lidar_suppress_behind ? "on" : "off",
       scan_topic.c_str(), cloud_topic.c_str(),
       params_.min_obstacle_height, params_.max_obstacle_height,
+      params_.enable_ground_plane_fit ? "on" : "off",
+      params_.ground_fit_band_m, params_.ground_fit_max_tilt_deg, params_.ground_fit_max_offset_m,
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.frame_stride, params_.pixel_stride,
       params_.voxel_size, params_.min_points_per_cell,
@@ -288,6 +303,21 @@ private:
       "ground_slope_tolerance", params_.ground_slope_tolerance);
     params_.min_ground_height = this->declare_parameter<double>(
       "min_ground_height", params_.min_ground_height);
+
+    params_.enable_ground_plane_fit = this->declare_parameter<bool>(
+      "enable_ground_plane_fit", params_.enable_ground_plane_fit);
+    params_.ground_fit_band_m = this->declare_parameter<double>(
+      "ground_fit_band_m", params_.ground_fit_band_m);
+    params_.ground_fit_max_tilt_deg = this->declare_parameter<double>(
+      "ground_fit_max_tilt_deg", params_.ground_fit_max_tilt_deg);
+    params_.ground_fit_max_offset_m = this->declare_parameter<double>(
+      "ground_fit_max_offset_m", params_.ground_fit_max_offset_m);
+    params_.ground_fit_inlier_threshold = this->declare_parameter<double>(
+      "ground_fit_inlier_threshold", params_.ground_fit_inlier_threshold);
+    params_.ground_fit_min_inliers = this->declare_parameter<int>(
+      "ground_fit_min_inliers", params_.ground_fit_min_inliers);
+    params_.ground_fit_smoothing_alpha = this->declare_parameter<double>(
+      "ground_fit_smoothing_alpha", params_.ground_fit_smoothing_alpha);
 
     params_.min_obstacle_distance = this->declare_parameter<double>(
       "min_obstacle_distance", params_.min_obstacle_distance);
@@ -339,6 +369,8 @@ private:
       "enable_lidar_filter", params_.enable_lidar_filter);
     params_.lidar_scan_topic = this->declare_parameter<std::string>(
       "lidar_scan_topic", params_.lidar_scan_topic);
+    params_.lidar_use_best_effort_qos = this->declare_parameter<bool>(
+      "lidar_use_best_effort_qos", params_.lidar_use_best_effort_qos);
     params_.lidar_match_radius = this->declare_parameter<double>(
       "lidar_match_radius", params_.lidar_match_radius);
     params_.lidar_match_range_scale = this->declare_parameter<double>(
@@ -385,6 +417,20 @@ private:
         next.ground_slope_tolerance = p.as_double();
       } else if (name == "min_ground_height") {
         next.min_ground_height = p.as_double();
+      } else if (name == "enable_ground_plane_fit") {
+        next.enable_ground_plane_fit = p.as_bool();
+      } else if (name == "ground_fit_band_m") {
+        next.ground_fit_band_m = p.as_double();
+      } else if (name == "ground_fit_max_tilt_deg") {
+        next.ground_fit_max_tilt_deg = p.as_double();
+      } else if (name == "ground_fit_max_offset_m") {
+        next.ground_fit_max_offset_m = p.as_double();
+      } else if (name == "ground_fit_inlier_threshold") {
+        next.ground_fit_inlier_threshold = p.as_double();
+      } else if (name == "ground_fit_min_inliers") {
+        next.ground_fit_min_inliers = static_cast<int>(p.as_int());
+      } else if (name == "ground_fit_smoothing_alpha") {
+        next.ground_fit_smoothing_alpha = p.as_double();
       } else if (name == "min_obstacle_distance") {
         next.min_obstacle_distance = p.as_double();
       } else if (name == "max_obstacle_distance") {
@@ -514,14 +560,26 @@ private:
         "lidar_match_radius>=0, lidar_match_range_scale>=0, lidar_max_age_sec>0 required";
       return result;
     }
+    if (next.ground_fit_band_m <= 0.02 || next.ground_fit_max_tilt_deg <= 0.0 ||
+      next.ground_fit_max_tilt_deg > 25.0 || next.ground_fit_max_offset_m <= 0.0 ||
+      next.ground_fit_inlier_threshold <= 0.002 || next.ground_fit_min_inliers < 20 ||
+      next.ground_fit_smoothing_alpha <= 0.0 || next.ground_fit_smoothing_alpha > 1.0)
+    {
+      result.successful = false;
+      result.reason =
+        "ground_fit_band_m>0.02, tilt in (0,25], offset>0, inlier_thresh>0.002, "
+        "min_inliers>=20, alpha in (0,1] required";
+      return result;
+    }
 
     params_ = next;
     RCLCPP_INFO(
       this->get_logger(),
-      "Updated params: height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm "
+      "Updated params: height=[%.3f, %.3f]m gnd_fit=%s dist=[%.2f, %.2f]m lateral=+-%.2fm "
       "slope=%.4f voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm "
       "lidar_filter=%s(r=%.2f+%.2f*d,behind=%s) frame_stride=%d pixel_stride=%d",
       params_.min_obstacle_height, params_.max_obstacle_height,
+      params_.enable_ground_plane_fit ? "on" : "off",
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.ground_slope_tolerance,
       params_.voxel_size, params_.min_points_per_cell,
@@ -824,6 +882,187 @@ private:
       geometry_ = geometry;
     }
 
+    // [3b/6] 受约束地面平面拟合：仅用 TF 地面先验带内降采样点做快速 RANSAC + 3x3 最小二乘，
+    //        严格约束法向倾角与原点偏移并做 EMA 平滑；内点不足时沿用上次平滑平面（或回退 z=0）。
+    double gp_nx = 0.0, gp_ny = 0.0, gp_nz = 1.0, gp_d = 0.0;
+    bool gp_valid = false;
+    if (cfg.enable_ground_plane_fit) {
+      const size_t n_u_samples = (u_end > u_start) ? (1 + (u_end - u_start - 1) / stride) : 0;
+      const size_t n_v_samples = (v_end > v_start) ? (1 + (v_end - v_start - 1) / stride) : 0;
+      const size_t g_step = 3;  // 在已降采样网格上再隔 3 点采样（总步长约 6px），兼顾精度与 <0.5ms 速度
+      ground_cands_.clear();
+      ground_cands_.reserve((n_u_samples / g_step + 1) * (n_v_samples / g_step + 1));
+
+      const double g_min_d = std::max(cfg.min_obstacle_distance, 0.35);
+      const double g_max_d = std::min(cfg.max_obstacle_distance, 4.5);
+      for (size_t sv = 0; sv < n_v_samples; sv += g_step) {
+        const uint32_t v = v_start + static_cast<uint32_t>(sv) * stride;
+        const uint8_t * row_ptr = data_ptr + static_cast<size_t>(v) * row_step;
+        const size_t row_base = sv * n_u_samples;
+        for (size_t su = 0; su < n_u_samples; su += g_step) {
+          const uint32_t u = u_start + static_cast<uint32_t>(su) * stride;
+          const auto & ray = rays_[row_base + su];
+          if (ray.beam < 0) {
+            continue;
+          }
+          double depth_m = 0.0;
+          if (is_16u) {
+            uint16_t raw = 0;
+            std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(uint16_t), sizeof(uint16_t));
+            if (raw == 0) {
+              continue;
+            }
+            depth_m = static_cast<double>(raw) * cfg.depth_unit_scale;
+          } else {
+            float raw = 0.0f;
+            std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(float), sizeof(float));
+            if (!(raw > 0.0f) || std::isinf(raw)) {
+              continue;
+            }
+            depth_m = raw;
+          }
+          if (depth_m < cfg.min_depth_raw || depth_m > cfg.max_depth_raw) {
+            continue;
+          }
+          const double dist = ray.horizontal * depth_m;
+          if (dist < g_min_d || dist > g_max_d) {
+            continue;
+          }
+          const double z = ray.dz * depth_m + tz;
+          if (std::abs(z) > cfg.ground_fit_band_m) {
+            continue;
+          }
+          ground_cands_.push_back({ray.dx * depth_m + tx, ray.dy * depth_m + ty, z});
+        }
+      }
+
+      const size_t nc = ground_cands_.size();
+      const double min_nz = std::cos(cfg.ground_fit_max_tilt_deg * kDegToRad);
+      if (nc >= static_cast<size_t>(cfg.ground_fit_min_inliers)) {
+        // 确定性伪随机 RANSAC（48 次迭代，先校验法向倾角与原点偏移再计内点，杜绝误拟合桌面/箱顶）
+        uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (nc * 2654435761ULL);
+        auto nextIdx = [&]() -> size_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return static_cast<size_t>((rng * 2685821657736338717ULL) % nc);
+          };
+
+        double best_nx = 0.0, best_ny = 0.0, best_nz = 1.0, best_d = 0.0;
+        size_t best_cnt = 0;
+        for (int iter = 0; iter < 48; ++iter) {
+          const size_t i0 = nextIdx();
+          const size_t i1 = nextIdx();
+          const size_t i2 = nextIdx();
+          if (i0 == i1 || i1 == i2 || i0 == i2) {
+            continue;
+          }
+          const auto & p0 = ground_cands_[i0];
+          const auto & p1 = ground_cands_[i1];
+          const auto & p2 = ground_cands_[i2];
+          const double ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+          const double vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+          double cnx = uy * vz - uz * vy;
+          double cny = uz * vx - ux * vz;
+          double cnz = ux * vy - uy * vx;
+          const double norm = std::sqrt(cnx * cnx + cny * cny + cnz * cnz);
+          if (norm < 1e-4) {
+            continue;
+          }
+          const double inv_norm = (cnz >= 0.0 ? 1.0 : -1.0) / norm;
+          cnx *= inv_norm;
+          cny *= inv_norm;
+          cnz *= inv_norm;
+          if (cnz < min_nz) {
+            continue;
+          }
+          const double cd = -(cnx * p0[0] + cny * p0[1] + cnz * p0[2]);
+          if (std::abs(-cd / cnz) > cfg.ground_fit_max_offset_m) {
+            continue;
+          }
+          size_t cnt = 0;
+          for (const auto & pt : ground_cands_) {
+            if (std::abs(cnx * pt[0] + cny * pt[1] + cnz * pt[2] + cd) <=
+              cfg.ground_fit_inlier_threshold)
+            {
+              ++cnt;
+            }
+          }
+          if (cnt > best_cnt) {
+            best_cnt = cnt;
+            best_nx = cnx;
+            best_ny = cny;
+            best_nz = cnz;
+            best_d = cd;
+          }
+        }
+
+        // 用全部内点做 3x3 最小二乘精修 z = a*x + b*y + c
+        if (best_cnt >= static_cast<size_t>(cfg.ground_fit_min_inliers)) {
+          double sxx = 0.0, sxy = 0.0, sx = 0.0;
+          double syy = 0.0, sy = 0.0, sw = 0.0;
+          double sxz = 0.0, syz = 0.0, sz = 0.0;
+          for (const auto & pt : ground_cands_) {
+            if (std::abs(best_nx * pt[0] + best_ny * pt[1] + best_nz * pt[2] + best_d) <=
+              cfg.ground_fit_inlier_threshold)
+            {
+              const double px = pt[0], py = pt[1], pz = pt[2];
+              sxx += px * px; sxy += px * py; sx += px;
+              syy += py * py; sy += py; sw += 1.0;
+              sxz += px * pz; syz += py * pz; sz += pz;
+            }
+          }
+          // 克莱默法则求解 3x3 对称法方程
+          auto det3 = [](double a00, double a01, double a02,
+              double a10, double a11, double a12,
+              double a20, double a21, double a22) -> double {
+              return a00 * (a11 * a22 - a12 * a21) -
+                     a01 * (a10 * a22 - a12 * a20) +
+                     a02 * (a10 * a21 - a11 * a20);
+            };
+          const double D = det3(sxx, sxy, sx, sxy, syy, sy, sx, sy, sw);
+          if (std::abs(D) > 1e-9) {
+            const double a = det3(sxz, sxy, sx, syz, syy, sy, sz, sy, sw) / D;
+            const double b = det3(sxx, sxz, sx, sxy, syz, sy, sx, sz, sw) / D;
+            const double c = det3(sxx, sxy, sxz, sxy, syy, syz, sx, sy, sz) / D;
+            const double inv_n = 1.0 / std::sqrt(a * a + b * b + 1.0);
+            const double rnx = -a * inv_n;
+            const double rny = -b * inv_n;
+            const double rnz = inv_n;
+            const double rd = -c * inv_n;
+            if (rnz >= min_nz && std::abs(-rd / rnz) <= cfg.ground_fit_max_offset_m) {
+              if (!has_ground_plane_) {
+                gp_nx_ = rnx; gp_ny_ = rny; gp_nz_ = rnz; gp_d_ = rd;
+                has_ground_plane_ = true;
+              } else {
+                const double alpha = cfg.ground_fit_smoothing_alpha;
+                const double keep = 1.0 - alpha;
+                double snx = keep * gp_nx_ + alpha * rnx;
+                double sny = keep * gp_ny_ + alpha * rny;
+                double snz = keep * gp_nz_ + alpha * rnz;
+                const double sn = std::sqrt(snx * snx + sny * sny + snz * snz);
+                if (sn > 1e-6) {
+                  gp_nx_ = snx / sn;
+                  gp_ny_ = sny / sn;
+                  gp_nz_ = snz / sn;
+                  gp_d_ = keep * gp_d_ + alpha * rd;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (has_ground_plane_) {
+        gp_nx = gp_nx_;
+        gp_ny = gp_ny_;
+        gp_nz = gp_nz_;
+        gp_d = gp_d_;
+        gp_valid = true;
+      }
+    } else {
+      has_ground_plane_ = false;
+    }
+
     // [4/6] 深度解码、障碍柱统计与空地投票。
     size_t sample = 0;
     for (uint32_t v = v_start; v < v_end; v += stride) {
@@ -893,9 +1132,13 @@ private:
             continue;
           }
         }
+        const double x = ray.dx * depth_m + tx;
+        const double y = ray.dy * depth_m + ty;
         const double z = ray.dz * depth_m + tz;
+        // 启用受约束地面平面拟合时，使用点到拟合地面的有符号高度 h 替代固定 TF 的 z
+        const double h = gp_valid ? (gp_nx * x + gp_ny * y + gp_nz * z + gp_d) : z;
         // 所有有限深度（含超量程远景）都必须先通过高度边界检查。
-        if (z < cfg.min_ground_height || z > cfg.max_obstacle_height) {
+        if (h < cfg.min_ground_height || h > cfg.max_obstacle_height) {
           continue;
         }
         const double dist = ray.horizontal * depth_m;
@@ -907,14 +1150,12 @@ private:
           continue;
         }
         // 检测范围内的地面点既不标障，也不参与清除投票。
-        if (z < cfg.min_obstacle_height + cfg.ground_slope_tolerance * dist ||
+        if (h < cfg.min_obstacle_height + cfg.ground_slope_tolerance * dist ||
           dist < cfg.min_obstacle_distance ||
           std::abs(ray.lateral * depth_m) > cfg.max_lateral_distance)
         {
           continue;
         }
-        const double x = ray.dx * depth_m + tx;
-        const double y = ray.dy * depth_m + ty;
         const auto ix = static_cast<int32_t>(std::floor(x * inv_voxel));
         const auto iy = static_cast<int32_t>(std::floor(y * inv_voxel));
         auto & col = columns_[ColKey{ix, iy}];
@@ -1178,7 +1419,7 @@ private:
     if (cfg.publish_markers && marker_pub_->get_subscription_count() > 0) {
       publishRoiMarkers(
         msg->header.stamp, cfg, angle_min, angle_max, obstacle_columns,
-        lidar_active, lidar_suppressed_columns);
+        lidar_active, lidar_suppressed_columns, gp_valid, gp_valid ? (-gp_d / gp_nz) : 0.0);
     }
   }
 
@@ -1223,7 +1464,9 @@ private:
     double angle_max,
     size_t obstacle_columns,
     bool lidar_active,
-    size_t lidar_suppressed_columns)
+    size_t lidar_suppressed_columns,
+    bool ground_fit_valid,
+    double ground_z0)
   {
     visualization_msgs::msg::MarkerArray arr;
 
@@ -1285,13 +1528,27 @@ private:
     text.color.b = 0.2f;
     text.color.a = 0.95f;
     char buf[256];
-    if (lidar_active) {
+    if (lidar_active && ground_fit_valid) {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu (LidarCut=%zu, Gnd=%+.1fcm)",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns, lidar_suppressed_columns, ground_z0 * 100.0);
+    } else if (lidar_active) {
       std::snprintf(
         buf, sizeof(buf),
         "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu (LidarCut=%zu)",
         cfg.min_obstacle_height, cfg.max_obstacle_height,
         cfg.min_obstacle_distance, cfg.max_obstacle_distance,
         obstacle_columns, lidar_suppressed_columns);
+    } else if (ground_fit_valid) {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu (Gnd=%+.1fcm)",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns, ground_z0 * 100.0);
     } else {
       std::snprintf(
         buf, sizeof(buf),
@@ -1335,6 +1592,9 @@ private:
   std::vector<uint8_t> lidar_suppressed_beam_;
   std::vector<float> lidar_beam_min_;
   std::unordered_map<ColKey, std::vector<std::pair<double, double>>, ColKeyHash> lidar_grid_;
+  std::vector<std::array<double, 3>> ground_cands_;
+  bool has_ground_plane_{false};
+  double gp_nx_{0.0}, gp_ny_{0.0}, gp_nz_{1.0}, gp_d_{0.0};
   std::array<double, 22> geometry_{};
   std::vector<Ray> rays_;
   std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash> voxels_;
