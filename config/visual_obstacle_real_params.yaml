@@ -1,0 +1,113 @@
+# ==============================================================================
+# 视觉避障模块参数配置 — 真机测试配置（MoveBot + Orbbec Gemini 336L | feat/VoxelLayer）
+#
+# 适用环境（已于 2026-12-30 在 MoveBot 香橙派 RK3588 + ROS 2 Humble 实车验收）：
+#   - 深度相机：Orbbec Gemini 336L（640×480 @ 10 Hz，16UC1 毫米；建议驱动开启
+#     enable_hardware_noise_removal_filter:=true，零掉帧减少 30%~44% 冗余柱）
+#   - 单线激光：LSLiDAR M10P（/scan，RELIABLE，高度 z = 0.342 m）
+#   - 解耦外参：publish_camera_extrinsic_tf: true，自动发布 laser_link -> camera_link，
+#     无需修改原车工程 movebot_bringup/config/robot_tf.yaml
+#   - Gazebo 仿真请改用同目录 visual_obstacle_sim_params.yaml
+#
+# 实车验收实测指标：
+#   - /visual_obstacle/points:       ~10.8~11.1 Hz，均 ~250~270 点/帧（marking=true）
+#   - /visual_obstacle/clear_points: ~10.8~11.1 Hz，均 ~2,150~2,250 点/帧（clearing=true）
+#   - 香橙派 CPU：depth_obstacle_node ~20%，controller_server ~16.6%（vs 2D 仅 +0.1%）
+#   - 空场洁净率 96.5% ~ 99.4%（0 地板误报）；悬空椅背与 9~15 cm 矮障碍均零误擦丝滑绕过
+# ==============================================================================
+depth_obstacle_node:
+  ros__parameters:
+    # -------------------- 输出模式与话题配置 --------------------
+    voxel_mode: true
+    depth_image_topic: "/camera/depth/image_raw"
+    camera_info_topic: "/camera/depth/camera_info"
+    output_points_topic: "/visual_obstacle/points"
+    output_clear_points_topic: "/visual_obstacle/clear_points"
+    output_scan_topic: "/visual_obstacle/scan"
+    output_markers_topic: "/visual_obstacle/markers"
+    # 深度订阅 QoS：false=RELIABLE（匹配奥比中光 Gemini 336L，防止大图 UDP 分片丢包）
+    use_best_effort_qos: false
+
+    # -------------------- 坐标系配置 --------------------
+    target_frame: "base_footprint"
+    scan_frame: "visual_scan_frame"
+    # 自动读取深度图 header.frame_id（实车为 camera_color_optical_frame）
+    camera_optical_frame_override: ""
+    publish_scan_frame_tf: true
+
+    # -------------------- 解耦式相机外参 TF（真机开启，免改原车工程）--------------------
+    # 实车 TF 树雷达帧名为 laser_link，由本节点直接发布 laser_link -> camera_link 静态外参
+    publish_camera_extrinsic_tf: true
+    camera_parent_frame: "laser_link"
+    camera_child_frame: "camera_link"
+    camera_xyz: [0.042936580, 0.055750330, -0.087401301]
+    camera_rpy: [-0.002016586, 0.026141056, -0.005177480]
+
+    # -------------------- 高度限制参数（单位：米，相对拟合地面零点）--------------------
+    # 配合受约束地面平面拟合，实车 0.06 m 即可稳定检出 9~15 cm 低矮障碍且零地板误报
+    min_obstacle_height: 0.06
+    max_obstacle_height: 1.20
+    ground_slope_tolerance: 0.005
+    min_ground_height: -0.20
+
+    # -------------------- 受约束地面平面拟合（自适应吸收实车地板起伏与微倾）--------------------
+    # 实车实测不同区域地板偏移达 -4.8 cm ~ +2.3 cm，开启后全部平滑吸收
+    enable_ground_plane_fit: true
+    ground_fit_band_m: 0.15
+    ground_fit_max_tilt_deg: 5.0
+    ground_fit_max_offset_m: 0.08
+    ground_fit_inlier_threshold: 0.025
+    ground_fit_min_inliers: 150
+    ground_fit_smoothing_alpha: 0.25
+
+    # -------------------- 距离与视场限制参数（单位：米 / 度）--------------------
+    min_obstacle_distance: 0.25
+    max_obstacle_distance: 6.00
+    min_depth_raw: 0.20
+    max_depth_raw: 7.00
+    max_lateral_distance: 4.00
+    use_custom_fov: false
+    fov_min_angle_deg: -43.0
+    fov_max_angle_deg: 43.0
+
+    # -------------------- 降采样、ROI 与三级抗噪滤波参数 --------------------
+    frame_stride: 1
+    pixel_stride: 2
+    roi_top_ratio: 0.0
+    roi_bottom_ratio: 1.0
+    roi_left_ratio: 0.0
+    roi_right_ratio: 1.0
+    voxel_size: 0.05
+    # 真机配合硬件去噪推荐 6（有效压制远端杂散飞点，同时保留 9~15 cm 矮物体）
+    min_points_per_cell: 6
+    min_neighbors_per_cell: 1
+    max_depth_jump_m: 0.15
+    min_ground_points_per_beam: 3
+
+    # -------------------- 3D VoxelLayer 稀疏清障射线参数 --------------------
+    # 640×480 下步长 10 约 2,100~2,500 点/帧，带 2D R2 帧间相移消除静态 3D Bresenham 漏扫
+    clear_pixel_stride: 10
+    clear_endpoint_backoff_m: 0.05
+    clear_free_space: true
+
+    # -------------------- 激光辅助去重参数（方案 A）--------------------
+    enable_lidar_filter: true
+    lidar_scan_topic: "/scan"
+    # 实车 LSLiDAR 必须用 RELIABLE（false），防止板端高负载下 BEST_EFFORT 丢包断流
+    lidar_use_best_effort_qos: false
+    lidar_match_radius: 0.20
+    lidar_match_range_scale: 0.04
+    lidar_suppress_behind: true
+    # 高负载下偶发雷达调度抖动约 1.5~1.6 s，可根据板端负载调至 1.5~2.0 s
+    lidar_max_age_sec: 1.5
+
+    # -------------------- 虚拟 2D LaserScan 兼容参数（仅 voxel_mode=false 时生效）--------------------
+    scan_angle_increment_deg: 0.75
+    scan_range_min: 0.20
+    scan_range_max: 10.0
+
+    # -------------------- 深度单位与可视化 --------------------
+    depth_unit_scale: 0.001
+    publish_pointcloud: true
+    publish_markers: true
+    tf_lookup_timeout_sec: 0.05

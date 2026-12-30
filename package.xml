@@ -4,8 +4,11 @@
   <name>nav2_visual_obstacle</name>
   <version>0.1.0</version>
   <description>
-    Depth image to optical-frame PointCloud2 for Nav2 VoxelLayer, with sampling,
-    optional camera extrinsics and local/global costmap configuration examples.
+    Depth-image visual obstacle node for Nav2 3D VoxelLayer using dual sparse
+    PointCloud2 sources (marked obstacle voxels + 3D clearing rays with 2D R2
+    phase dithering), constrained ground plane fitting, 3-stage anti-noise
+    filtering, LiDAR-assisted incremental deduplication, and decoupled camera
+    extrinsic TF publishing.
   </description>
   <maintainer email="weiyu@movebot.local">weiyu</maintainer>
   <license>Apache-2.0</license>

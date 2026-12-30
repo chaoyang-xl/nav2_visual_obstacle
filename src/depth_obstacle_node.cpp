@@ -6,8 +6,7 @@
 
 // ============================================================================
 // MoveBot 视觉避障核心节点（depth_obstacle_node）
-// voxel_mode=true：仅反投影单点云，在 Nav2 VoxelLayer 内过滤、清除和标记。
-// 二维兼容模式：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
+// 功能：订阅深度相机图像与内参，通过 TF 投影到地面坐标系（base_footprint），
 //      进行高度/距离/横向过滤、2D 柱体素去噪与空地投票，
 //      输出虚拟 2D 激光（/visual_obstacle/scan）、3D 点云（/visual_obstacle/points）
 //      以及 RViz 检测区域可视化标记（/visual_obstacle/markers）。
@@ -23,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "geometry_msgs/msg/transform_stamped.hpp"
@@ -52,6 +52,7 @@ struct Column
   int last{-1};
   double nearest{std::numeric_limits<double>::infinity()};
   double bearing_sum{0.0};
+  bool lidar_matched{false};
 };
 
 struct Ray
@@ -136,11 +137,20 @@ struct Params
   std::vector<double> camera_xyz{0.042936580, 0.055750330, -0.087401301};
   std::vector<double> camera_rpy{-0.002016586, 0.026141056, -0.005177480};
 
-  // 高度过滤参数（相对 target_frame 地面 z = 0.0 m）
+  // 高度过滤参数（相对 target_frame 地面 z = 0.0 m；启用地面平面拟合后相对拟合地面 h = 0.0 m）
   double min_obstacle_height{0.06};                     // 最小障碍高度（低于视为地面/地垫忽略）
   double max_obstacle_height{1.20};                     // 最大障碍高度（高于视为高空横梁/天花板忽略）
   double ground_slope_tolerance{0.005};                 // 随距离递增的地面坡度/俯仰角误差补偿系数（m/m）
   double min_ground_height{-0.20};                      // 有限深度点的最低有效高度（含远景）
+
+  // 受约束地面平面拟合参数（仅替换地面零点 z=0，带 TF 先验约束与内点不足自动回退）
+  bool enable_ground_plane_fit{true};                   // 是否启用受约束地面平面拟合（false 退回固定 TF z=0）
+  double ground_fit_band_m{0.15};                       // 候选地面点的 TF 高度先验带 |z| <= band（m）
+  double ground_fit_max_tilt_deg{5.0};                  // 允许拟合地面相对水平面的最大倾角（度），防止误拟合墙面/斜坡
+  double ground_fit_max_offset_m{0.08};                 // 允许拟合地面在车体原点处的最大高度偏移 |z0|（m），防止误拟合桌面/箱顶
+  double ground_fit_inlier_threshold{0.025};            // RANSAC 内点判定距离阈值（m）
+  int ground_fit_min_inliers{150};                      // 接受新平面所需的最少降采样内点数（不足时沿用平滑平面/回退 z=0）
+  double ground_fit_smoothing_alpha{0.25};              // 帧间 EMA 平滑系数 (0, 1]，越大响应越快、越小越稳
 
   // 距离与视场角过滤参数（水平距离相对相机地面投影点）
   double min_obstacle_distance{0.25};                   // 最小检测水平距离（m）
@@ -161,6 +171,8 @@ struct Params
   double roi_right_ratio{1.0};                          // 图像有效区域右边界比例 [0, 1]
   double voxel_size{0.05};                              // 体素网格边长（m，建议与代价地图分辨率一致）
   int min_points_per_cell{4};                           // 单个 (ix, iy) 垂直柱内最少像素数（过滤孤立飞点）
+  int min_neighbors_per_cell{1};                        // 3×3 邻域内至少需要的相邻有效障碍柱数（0=关闭，1=滤除单格浮空孤岛）
+  double max_depth_jump_m{0.15};                        // 深度跳变飞点阈值（m，<=0关闭；与4邻域跳变超过该值且支持不足则丢弃）
   int min_ground_points_per_beam{3};                    // 每条射线所需最少远景和有效 +inf 票数
 
   // 虚拟 2D LaserScan 输出参数
@@ -168,9 +180,24 @@ struct Params
   double scan_range_min{0.20};                          // LaserScan 消息声明的最小测距（m）
   double scan_range_max{10.0};                          // LaserScan 消息声明的最大测距（m，需大于清除半径）
   bool clear_free_space{true};                          // 是否对已确认空地射线发 +inf 触发 Nav2 动态清除
+
+  // 激光辅助去重参数（方案 A：剔除已被单线激光扫到的重合障碍，视觉仅作增量补充）
+  bool enable_lidar_filter{true};                       // 是否启用激光辅助去重（激光断流或超时时自动回退全量视觉）
+  std::string lidar_scan_topic{"/scan"};                // 单线激光雷达话题
+  bool lidar_use_best_effort_qos{false};                // 激光订阅 QoS：false=RELIABLE（匹配实车 LSLiDAR 与仿真，防高负载丢包）；true=BEST_EFFORT
+  double lidar_match_radius{0.20};                      // 2D 欧氏匹配基础半径（m）
+  double lidar_match_range_scale{0.04};                 // 随距离放宽的匹配容差系数（tol = radius + scale * dist）
+  bool lidar_suppress_behind{true};                     // 同射线方向上，若视觉障碍位于激光命中之后（r_v >= r_l）也一并剔除
+  double lidar_max_age_sec{1.5};                        // 激光数据最大有效时效（秒），超时自动回退全量视觉
+
+  // 3D VoxelLayer 双稀疏观测源参数（feat/VoxelLayer 默认 voxel_mode=true）
+  bool voxel_mode{true};                                // true=双稀疏 3D 点云接入 VoxelLayer（不发 2D scan）；false=兼容 2D LaserScan 接入 ObstacleLayer
+  int clear_pixel_stride{10};                           // 稀疏 3D 清障点云像素步长（10 表示 640×480 每 10×10 采 1 点，实测约 2,150~2,500 点/帧，较原始降采样点云轻 ~25~30 倍）
+  double clear_endpoint_backoff_m{0.05};                // 有限深度清障端点向相机回退距离（m，约 1 体素，防清障射线误削静止障碍物前表面）
+
   // 深度单位缩放、调试话题与 TF 超时参数
   double depth_unit_scale{0.001};                       // 16UC1 深度缩放因子（毫米转米为 0.001）
-  bool publish_pointcloud{true};                        // 是否发布 /visual_obstacle/points 点云
+  bool publish_pointcloud{true};                        // 是否发布 /visual_obstacle/points 3D 障碍体素点云
   bool publish_markers{true};                           // 是否发布 RViz 检测区域可视化 Marker
   double tf_lookup_timeout_sec{0.05};                   // 查询相机到地面坐标系 TF 的超时时间（秒）
 };
@@ -181,22 +208,21 @@ public:
   DepthObstacleNode()
   : Node("depth_obstacle_node")
   {
-    rcl_interfaces::msg::ParameterDescriptor startup;
-    startup.read_only = true;
-    voxel_mode_ = declare_parameter<bool>("voxel_mode", true, startup);
     declareAndLoadParameters();
 
-    if (!voxel_mode_) {
-      tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
-      tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
-    }
+    tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
     static_tf_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
     maybePublishCameraExtrinsicTf();
 
     const std::string depth_topic = this->get_parameter("depth_image_topic").as_string();
     const std::string info_topic = this->get_parameter("camera_info_topic").as_string();
+    const std::string scan_topic = this->get_parameter("output_scan_topic").as_string();
     const std::string cloud_topic = this->get_parameter("output_points_topic").as_string();
+    const std::string clear_cloud_topic = this->get_parameter("output_clear_points_topic").as_string();
+    const std::string markers_topic = this->get_parameter("output_markers_topic").as_string();
     const bool use_best_effort = this->get_parameter("use_best_effort_qos").as_bool();
+    voxel_mode_ = params_.voxel_mode;
 
     // 默认使用 RELIABLE QoS，避免 640×480（约 1.2 MB）大图在 UDP 分片传输时丢包，
     // 同时匹配奥比中光 Gemini 336L 驱动（默认 RELIABLE）与 Gazebo ros_gz_bridge（RELIABLE）
@@ -211,33 +237,48 @@ public:
       depth_topic, sub_qos,
       std::bind(&DepthObstacleNode::depthCallback, this, std::placeholders::_1));
 
+    // 激光订阅默认使用 RELIABLE（匹配实车 LSLiDAR 与仿真，避免高负载下 BEST_EFFORT 丢包断流）；
+    // 若接入仅发布 BEST_EFFORT 的第三方雷达驱动，可将 lidar_use_best_effort_qos 设为 true
+    auto lidar_qos = params_.lidar_use_best_effort_qos ?
+      rclcpp::SensorDataQoS() :
+      rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
+    lidar_sub_ = this->create_subscription<sensor_msgs::msg::LaserScan>(
+      params_.lidar_scan_topic, lidar_qos,
+      std::bind(&DepthObstacleNode::lidarCallback, this, std::placeholders::_1));
+
     auto pub_qos = rclcpp::QoS(rclcpp::KeepLast(5)).reliable();
-    cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(cloud_topic, pub_qos);
-    std::string scan_topic;
     if (!voxel_mode_) {
-      scan_topic = this->get_parameter("output_scan_topic").as_string();
-      const std::string markers_topic = this->get_parameter("output_markers_topic").as_string();
       scan_pub_ = this->create_publisher<sensor_msgs::msg::LaserScan>(scan_topic, pub_qos);
-      marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(markers_topic, pub_qos);
     }
+    cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(cloud_topic, pub_qos);
+    clear_cloud_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
+      clear_cloud_topic, pub_qos);
+    marker_pub_ = this->create_publisher<visualization_msgs::msg::MarkerArray>(
+      markers_topic, pub_qos);
 
     param_cb_handle_ = this->add_on_set_parameters_callback(
       std::bind(&DepthObstacleNode::onParametersSet, this, std::placeholders::_1));
 
-    if (voxel_mode_) {
-      RCLCPP_INFO(get_logger(), "VoxelLayer XYZ cloud: %s -> %s, pixel_stride=%d",
-        depth_topic.c_str(), cloud_topic.c_str(), params_.pixel_stride);
-      return;
-    }
     RCLCPP_INFO(
       this->get_logger(),
-      "depth_obstacle_node started | depth=%s info=%s -> scan=%s points=%s | "
-      "height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm frame_stride=%d pixel_stride=%d voxel=%.3fm min_pts=%d",
-      depth_topic.c_str(), info_topic.c_str(), scan_topic.c_str(), cloud_topic.c_str(),
+      "depth_obstacle_node started | mode=%s depth=%s info=%s lidar=%s(filter=%s,r=%.2f+%.2f*d,behind=%s) -> "
+      "points=%s clear_points=%s scan=%s | "
+      "height=[%.3f, %.3f]m gnd_fit=%s(band=%.2fm,tilt<=%.1fdeg,off<=%.2fm) dist=[%.2f, %.2f]m lateral=+-%.2fm "
+      "frame_stride=%d pixel_stride=%d clear_stride=%d voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm",
+      voxel_mode_ ? "voxel_dual_cloud" : "2d_scan",
+      depth_topic.c_str(), info_topic.c_str(), params_.lidar_scan_topic.c_str(),
+      params_.enable_lidar_filter ? "on" : "off",
+      params_.lidar_match_radius, params_.lidar_match_range_scale,
+      params_.lidar_suppress_behind ? "on" : "off",
+      cloud_topic.c_str(), clear_cloud_topic.c_str(),
+      voxel_mode_ ? "off" : scan_topic.c_str(),
       params_.min_obstacle_height, params_.max_obstacle_height,
+      params_.enable_ground_plane_fit ? "on" : "off",
+      params_.ground_fit_band_m, params_.ground_fit_max_tilt_deg, params_.ground_fit_max_offset_m,
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.frame_stride, params_.pixel_stride,
-      params_.voxel_size, params_.min_points_per_cell);
+      params_.clear_pixel_stride, params_.voxel_size, params_.min_points_per_cell,
+      params_.min_neighbors_per_cell, params_.max_depth_jump_m);
   }
 
 private:
@@ -246,11 +287,21 @@ private:
   {
     this->declare_parameter<std::string>("depth_image_topic", "/camera/depth/image_raw");
     this->declare_parameter<std::string>("camera_info_topic", "/camera/depth/camera_info");
+    this->declare_parameter<std::string>("output_scan_topic", "/visual_obstacle/scan");
     this->declare_parameter<std::string>("output_points_topic", "/visual_obstacle/points");
+    this->declare_parameter<std::string>(
+      "output_clear_points_topic", "/visual_obstacle/clear_points");
+    this->declare_parameter<std::string>("output_markers_topic", "/visual_obstacle/markers");
     this->declare_parameter<bool>("use_best_effort_qos", false);
+    params_.voxel_mode = this->declare_parameter<bool>("voxel_mode", params_.voxel_mode);
 
+    params_.target_frame = this->declare_parameter<std::string>("target_frame", params_.target_frame);
+    params_.scan_frame = this->declare_parameter<std::string>("scan_frame", params_.scan_frame);
     params_.camera_optical_frame_override = this->declare_parameter<std::string>(
       "camera_optical_frame_override", params_.camera_optical_frame_override);
+    params_.publish_scan_frame_tf = this->declare_parameter<bool>(
+      "publish_scan_frame_tf", params_.publish_scan_frame_tf);
+
     params_.publish_camera_extrinsic_tf = this->declare_parameter<bool>(
       "publish_camera_extrinsic_tf", params_.publish_camera_extrinsic_tf);
     params_.camera_parent_frame = this->declare_parameter<std::string>(
@@ -262,22 +313,6 @@ private:
     params_.camera_rpy = this->declare_parameter<std::vector<double>>(
       "camera_rpy", params_.camera_rpy);
 
-    params_.frame_stride = std::max(
-      1, static_cast<int>(this->declare_parameter<int>("frame_stride", params_.frame_stride)));
-    params_.pixel_stride = this->declare_parameter<int>("pixel_stride", params_.pixel_stride);
-    params_.depth_unit_scale = this->declare_parameter<double>(
-      "depth_unit_scale", params_.depth_unit_scale);
-    if (voxel_mode_) {
-      return;  // 三维模式只暴露采集参数，过滤参数由 Nav2 管理。
-    }
-
-    this->declare_parameter<std::string>("output_scan_topic", "/visual_obstacle/scan");
-    this->declare_parameter<std::string>("output_markers_topic", "/visual_obstacle/markers");
-    params_.target_frame = this->declare_parameter<std::string>("target_frame", params_.target_frame);
-    params_.scan_frame = this->declare_parameter<std::string>("scan_frame", params_.scan_frame);
-    params_.publish_scan_frame_tf = this->declare_parameter<bool>(
-      "publish_scan_frame_tf", params_.publish_scan_frame_tf);
-
     params_.min_obstacle_height = this->declare_parameter<double>(
       "min_obstacle_height", params_.min_obstacle_height);
     params_.max_obstacle_height = this->declare_parameter<double>(
@@ -286,6 +321,21 @@ private:
       "ground_slope_tolerance", params_.ground_slope_tolerance);
     params_.min_ground_height = this->declare_parameter<double>(
       "min_ground_height", params_.min_ground_height);
+
+    params_.enable_ground_plane_fit = this->declare_parameter<bool>(
+      "enable_ground_plane_fit", params_.enable_ground_plane_fit);
+    params_.ground_fit_band_m = this->declare_parameter<double>(
+      "ground_fit_band_m", params_.ground_fit_band_m);
+    params_.ground_fit_max_tilt_deg = this->declare_parameter<double>(
+      "ground_fit_max_tilt_deg", params_.ground_fit_max_tilt_deg);
+    params_.ground_fit_max_offset_m = this->declare_parameter<double>(
+      "ground_fit_max_offset_m", params_.ground_fit_max_offset_m);
+    params_.ground_fit_inlier_threshold = this->declare_parameter<double>(
+      "ground_fit_inlier_threshold", params_.ground_fit_inlier_threshold);
+    params_.ground_fit_min_inliers = this->declare_parameter<int>(
+      "ground_fit_min_inliers", params_.ground_fit_min_inliers);
+    params_.ground_fit_smoothing_alpha = this->declare_parameter<double>(
+      "ground_fit_smoothing_alpha", params_.ground_fit_smoothing_alpha);
 
     params_.min_obstacle_distance = this->declare_parameter<double>(
       "min_obstacle_distance", params_.min_obstacle_distance);
@@ -304,6 +354,9 @@ private:
     params_.fov_max_angle_deg = this->declare_parameter<double>(
       "fov_max_angle_deg", params_.fov_max_angle_deg);
 
+    params_.frame_stride = std::max(
+      1, static_cast<int>(this->declare_parameter<int>("frame_stride", params_.frame_stride)));
+    params_.pixel_stride = this->declare_parameter<int>("pixel_stride", params_.pixel_stride);
     params_.roi_top_ratio = this->declare_parameter<double>("roi_top_ratio", params_.roi_top_ratio);
     params_.roi_bottom_ratio = this->declare_parameter<double>(
       "roi_bottom_ratio", params_.roi_bottom_ratio);
@@ -314,6 +367,10 @@ private:
     params_.voxel_size = this->declare_parameter<double>("voxel_size", params_.voxel_size);
     params_.min_points_per_cell = this->declare_parameter<int>(
       "min_points_per_cell", params_.min_points_per_cell);
+    params_.min_neighbors_per_cell = this->declare_parameter<int>(
+      "min_neighbors_per_cell", params_.min_neighbors_per_cell);
+    params_.max_depth_jump_m = this->declare_parameter<double>(
+      "max_depth_jump_m", params_.max_depth_jump_m);
     params_.min_ground_points_per_beam = this->declare_parameter<int>(
       "min_ground_points_per_beam", params_.min_ground_points_per_beam);
 
@@ -326,6 +383,27 @@ private:
     params_.clear_free_space = this->declare_parameter<bool>(
       "clear_free_space", params_.clear_free_space);
 
+    params_.enable_lidar_filter = this->declare_parameter<bool>(
+      "enable_lidar_filter", params_.enable_lidar_filter);
+    params_.lidar_scan_topic = this->declare_parameter<std::string>(
+      "lidar_scan_topic", params_.lidar_scan_topic);
+    params_.lidar_use_best_effort_qos = this->declare_parameter<bool>(
+      "lidar_use_best_effort_qos", params_.lidar_use_best_effort_qos);
+    params_.lidar_match_radius = this->declare_parameter<double>(
+      "lidar_match_radius", params_.lidar_match_radius);
+    params_.lidar_match_range_scale = this->declare_parameter<double>(
+      "lidar_match_range_scale", params_.lidar_match_range_scale);
+    params_.lidar_suppress_behind = this->declare_parameter<bool>(
+      "lidar_suppress_behind", params_.lidar_suppress_behind);
+    params_.lidar_max_age_sec = this->declare_parameter<double>(
+      "lidar_max_age_sec", params_.lidar_max_age_sec);
+    params_.clear_pixel_stride = this->declare_parameter<int>(
+      "clear_pixel_stride", params_.clear_pixel_stride);
+    params_.clear_endpoint_backoff_m = this->declare_parameter<double>(
+      "clear_endpoint_backoff_m", params_.clear_endpoint_backoff_m);
+
+    params_.depth_unit_scale = this->declare_parameter<double>(
+      "depth_unit_scale", params_.depth_unit_scale);
     params_.publish_pointcloud = this->declare_parameter<bool>(
       "publish_pointcloud", params_.publish_pointcloud);
     params_.publish_markers = this->declare_parameter<bool>(
@@ -361,6 +439,20 @@ private:
         next.ground_slope_tolerance = p.as_double();
       } else if (name == "min_ground_height") {
         next.min_ground_height = p.as_double();
+      } else if (name == "enable_ground_plane_fit") {
+        next.enable_ground_plane_fit = p.as_bool();
+      } else if (name == "ground_fit_band_m") {
+        next.ground_fit_band_m = p.as_double();
+      } else if (name == "ground_fit_max_tilt_deg") {
+        next.ground_fit_max_tilt_deg = p.as_double();
+      } else if (name == "ground_fit_max_offset_m") {
+        next.ground_fit_max_offset_m = p.as_double();
+      } else if (name == "ground_fit_inlier_threshold") {
+        next.ground_fit_inlier_threshold = p.as_double();
+      } else if (name == "ground_fit_min_inliers") {
+        next.ground_fit_min_inliers = static_cast<int>(p.as_int());
+      } else if (name == "ground_fit_smoothing_alpha") {
+        next.ground_fit_smoothing_alpha = p.as_double();
       } else if (name == "min_obstacle_distance") {
         next.min_obstacle_distance = p.as_double();
       } else if (name == "max_obstacle_distance") {
@@ -393,6 +485,10 @@ private:
         next.voxel_size = p.as_double();
       } else if (name == "min_points_per_cell") {
         next.min_points_per_cell = static_cast<int>(p.as_int());
+      } else if (name == "min_neighbors_per_cell") {
+        next.min_neighbors_per_cell = static_cast<int>(p.as_int());
+      } else if (name == "max_depth_jump_m") {
+        next.max_depth_jump_m = p.as_double();
       } else if (name == "min_ground_points_per_beam") {
         next.min_ground_points_per_beam = static_cast<int>(p.as_int());
       } else if (name == "scan_angle_increment_deg") {
@@ -403,6 +499,20 @@ private:
         next.scan_range_max = p.as_double();
       } else if (name == "clear_free_space") {
         next.clear_free_space = p.as_bool();
+      } else if (name == "enable_lidar_filter") {
+        next.enable_lidar_filter = p.as_bool();
+      } else if (name == "lidar_match_radius") {
+        next.lidar_match_radius = p.as_double();
+      } else if (name == "lidar_match_range_scale") {
+        next.lidar_match_range_scale = p.as_double();
+      } else if (name == "lidar_suppress_behind") {
+        next.lidar_suppress_behind = p.as_bool();
+      } else if (name == "lidar_max_age_sec") {
+        next.lidar_max_age_sec = p.as_double();
+      } else if (name == "clear_pixel_stride") {
+        next.clear_pixel_stride = static_cast<int>(p.as_int());
+      } else if (name == "clear_endpoint_backoff_m") {
+        next.clear_endpoint_backoff_m = p.as_double();
       } else if (name == "depth_unit_scale") {
         next.depth_unit_scale = p.as_double();
       } else if (name == "publish_pointcloud") {
@@ -426,14 +536,17 @@ private:
       result.reason = "min_obstacle_distance must be >= 0 and < max_obstacle_distance";
       return result;
     }
-    if (next.frame_stride < 1 || next.pixel_stride < 1 ||
+    if (next.frame_stride < 1 || next.pixel_stride < 1 || next.clear_pixel_stride < 1 ||
+      next.clear_endpoint_backoff_m < 0.0 || next.clear_endpoint_backoff_m > 0.5 ||
       next.voxel_size <= 0.005 || next.min_points_per_cell < 1 ||
-      next.min_ground_points_per_beam < 1)
+      next.min_ground_points_per_beam < 1 || next.min_neighbors_per_cell < 0 ||
+      next.min_neighbors_per_cell > 8 || next.max_depth_jump_m < 0.0)
     {
       result.successful = false;
       result.reason =
-        "frame_stride>=1, pixel_stride>=1, voxel_size>0.005, "
-        "min_points_per_cell>=1, min_ground_points_per_beam>=1 required";
+        "frame_stride>=1, pixel_stride>=1, clear_pixel_stride>=1, clear_endpoint_backoff_m in [0,0.5], "
+        "voxel_size>0.005, min_points_per_cell>=1, min_ground_points_per_beam>=1, "
+        "min_neighbors_per_cell in [0,8], max_depth_jump_m>=0 required";
       return result;
     }
     if (next.min_depth_raw < 0.0 || next.min_depth_raw >= next.max_depth_raw) {
@@ -467,19 +580,41 @@ private:
       result.reason = "fov_min_angle_deg must be < fov_max_angle_deg";
       return result;
     }
-
-    params_ = next;
-    if (voxel_mode_) {
+    if (next.lidar_match_radius < 0.0 || next.lidar_match_range_scale < 0.0 ||
+      next.lidar_max_age_sec <= 0.0)
+    {
+      result.successful = false;
+      result.reason =
+        "lidar_match_radius>=0, lidar_match_range_scale>=0, lidar_max_age_sec>0 required";
       return result;
     }
+    if (next.ground_fit_band_m <= 0.02 || next.ground_fit_max_tilt_deg <= 0.0 ||
+      next.ground_fit_max_tilt_deg > 25.0 || next.ground_fit_max_offset_m <= 0.0 ||
+      next.ground_fit_inlier_threshold <= 0.002 || next.ground_fit_min_inliers < 20 ||
+      next.ground_fit_smoothing_alpha <= 0.0 || next.ground_fit_smoothing_alpha > 1.0)
+    {
+      result.successful = false;
+      result.reason =
+        "ground_fit_band_m>0.02, tilt in (0,25], offset>0, inlier_thresh>0.002, "
+        "min_inliers>=20, alpha in (0,1] required";
+      return result;
+    }
+
+    params_ = next;
     RCLCPP_INFO(
       this->get_logger(),
-      "Updated params: height=[%.3f, %.3f]m dist=[%.2f, %.2f]m lateral=+-%.2fm "
-      "slope=%.4f voxel=%.3fm min_pts=%d frame_stride=%d pixel_stride=%d",
+      "Updated params: height=[%.3f, %.3f]m gnd_fit=%s dist=[%.2f, %.2f]m lateral=+-%.2fm "
+      "slope=%.4f voxel=%.3fm min_pts=%d min_nbrs=%d max_jump=%.2fm "
+      "lidar_filter=%s(r=%.2f+%.2f*d,behind=%s) frame_stride=%d pixel_stride=%d",
       params_.min_obstacle_height, params_.max_obstacle_height,
+      params_.enable_ground_plane_fit ? "on" : "off",
       params_.min_obstacle_distance, params_.max_obstacle_distance,
       params_.max_lateral_distance, params_.ground_slope_tolerance,
       params_.voxel_size, params_.min_points_per_cell,
+      params_.min_neighbors_per_cell, params_.max_depth_jump_m,
+      params_.enable_lidar_filter ? "on" : "off",
+      params_.lidar_match_radius, params_.lidar_match_range_scale,
+      params_.lidar_suppress_behind ? "on" : "off",
       params_.frame_stride, params_.pixel_stride);
     return result;
   }
@@ -503,6 +638,14 @@ private:
     info_height_ = msg->height;
     info_frame_id_ = msg->header.frame_id;
     has_camera_info_ = true;
+  }
+
+  // 单线激光雷达回调：缓存最新一帧扫描用于方案 A 激光辅助去重
+  void lidarCallback(const sensor_msgs::msg::LaserScan::ConstSharedPtr msg)
+  {
+    std::lock_guard<std::mutex> lock(lidar_mutex_);
+    latest_lidar_ = msg;
+    lidar_recv_time_ = this->get_clock()->now();
   }
 
   // 可选发布相机外参静态 TF（实车免改原工程 robot_tf.yaml）
@@ -659,28 +802,6 @@ private:
       return;
     }
 
-    // 若深度图分辨率与 CameraInfo 声明不一致，按比例缩放相机内参
-    const double scale_x = static_cast<double>(msg->width) / static_cast<double>(info_w);
-    const double scale_y = static_cast<double>(msg->height) / static_cast<double>(info_h);
-    const double inv_fx = 1.0 / (fx * scale_x);
-    const double inv_fy = 1.0 / (fy * scale_y);
-    const double scx = cx * scale_x;
-    const double scy = cy * scale_y;
-
-    // 单点云路径不进入二维高度过滤、柱去噪、射线投票或扫描生成。
-    if (voxel_mode_) {
-      if (cloud_pub_->get_subscription_count() > 0) {
-        if (is_16u) {
-          projectCloud<uint16_t>(*msg, optical_frame, cfg.pixel_stride, cfg.depth_unit_scale,
-            inv_fx, inv_fy, scx, scy);
-        } else {
-          projectCloud<float>(*msg, optical_frame, cfg.pixel_stride, 1.0,
-            inv_fx, inv_fy, scx, scy);
-        }
-      }
-      return;
-    }
-
     geometry_msgs::msg::TransformStamped tf_cam_to_base;
     try {
       tf_cam_to_base = tf_buffer_->lookupTransform(
@@ -712,6 +833,14 @@ private:
     const double sin_yaw = std::sin(cam_yaw);
 
     maybePublishScanFrameTf(cfg, msg->header.stamp, tx, ty, cam_yaw);
+
+    // 若深度图分辨率与 CameraInfo 声明不一致，按比例缩放相机内参
+    const double scale_x = static_cast<double>(msg->width) / static_cast<double>(info_w);
+    const double scale_y = static_cast<double>(msg->height) / static_cast<double>(info_h);
+    const double inv_fx = 1.0 / (fx * scale_x);
+    const double inv_fy = 1.0 / (fy * scale_y);
+    const double scx = cx * scale_x;
+    const double scy = cy * scale_y;
 
     // 计算虚拟 LaserScan 的水平角范围（位于 visual_scan_frame 下）
     constexpr double kDegToRad = M_PI / 180.0;
@@ -781,6 +910,187 @@ private:
       geometry_ = geometry;
     }
 
+    // [3b/6] 受约束地面平面拟合：仅用 TF 地面先验带内降采样点做快速 RANSAC + 3x3 最小二乘，
+    //        严格约束法向倾角与原点偏移并做 EMA 平滑；内点不足时沿用上次平滑平面（或回退 z=0）。
+    double gp_nx = 0.0, gp_ny = 0.0, gp_nz = 1.0, gp_d = 0.0;
+    bool gp_valid = false;
+    if (cfg.enable_ground_plane_fit) {
+      const size_t n_u_samples = (u_end > u_start) ? (1 + (u_end - u_start - 1) / stride) : 0;
+      const size_t n_v_samples = (v_end > v_start) ? (1 + (v_end - v_start - 1) / stride) : 0;
+      const size_t g_step = 3;  // 在已降采样网格上再隔 3 点采样（总步长约 6px），兼顾精度与 <0.5ms 速度
+      ground_cands_.clear();
+      ground_cands_.reserve((n_u_samples / g_step + 1) * (n_v_samples / g_step + 1));
+
+      const double g_min_d = std::max(cfg.min_obstacle_distance, 0.35);
+      const double g_max_d = std::min(cfg.max_obstacle_distance, 4.5);
+      for (size_t sv = 0; sv < n_v_samples; sv += g_step) {
+        const uint32_t v = v_start + static_cast<uint32_t>(sv) * stride;
+        const uint8_t * row_ptr = data_ptr + static_cast<size_t>(v) * row_step;
+        const size_t row_base = sv * n_u_samples;
+        for (size_t su = 0; su < n_u_samples; su += g_step) {
+          const uint32_t u = u_start + static_cast<uint32_t>(su) * stride;
+          const auto & ray = rays_[row_base + su];
+          if (ray.beam < 0) {
+            continue;
+          }
+          double depth_m = 0.0;
+          if (is_16u) {
+            uint16_t raw = 0;
+            std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(uint16_t), sizeof(uint16_t));
+            if (raw == 0) {
+              continue;
+            }
+            depth_m = static_cast<double>(raw) * cfg.depth_unit_scale;
+          } else {
+            float raw = 0.0f;
+            std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(float), sizeof(float));
+            if (!(raw > 0.0f) || std::isinf(raw)) {
+              continue;
+            }
+            depth_m = raw;
+          }
+          if (depth_m < cfg.min_depth_raw || depth_m > cfg.max_depth_raw) {
+            continue;
+          }
+          const double dist = ray.horizontal * depth_m;
+          if (dist < g_min_d || dist > g_max_d) {
+            continue;
+          }
+          const double z = ray.dz * depth_m + tz;
+          if (std::abs(z) > cfg.ground_fit_band_m) {
+            continue;
+          }
+          ground_cands_.push_back({ray.dx * depth_m + tx, ray.dy * depth_m + ty, z});
+        }
+      }
+
+      const size_t nc = ground_cands_.size();
+      const double min_nz = std::cos(cfg.ground_fit_max_tilt_deg * kDegToRad);
+      if (nc >= static_cast<size_t>(cfg.ground_fit_min_inliers)) {
+        // 确定性伪随机 RANSAC（48 次迭代，先校验法向倾角与原点偏移再计内点，杜绝误拟合桌面/箱顶）
+        uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (nc * 2654435761ULL);
+        auto nextIdx = [&]() -> size_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return static_cast<size_t>((rng * 2685821657736338717ULL) % nc);
+          };
+
+        double best_nx = 0.0, best_ny = 0.0, best_nz = 1.0, best_d = 0.0;
+        size_t best_cnt = 0;
+        for (int iter = 0; iter < 48; ++iter) {
+          const size_t i0 = nextIdx();
+          const size_t i1 = nextIdx();
+          const size_t i2 = nextIdx();
+          if (i0 == i1 || i1 == i2 || i0 == i2) {
+            continue;
+          }
+          const auto & p0 = ground_cands_[i0];
+          const auto & p1 = ground_cands_[i1];
+          const auto & p2 = ground_cands_[i2];
+          const double ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+          const double vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+          double cnx = uy * vz - uz * vy;
+          double cny = uz * vx - ux * vz;
+          double cnz = ux * vy - uy * vx;
+          const double norm = std::sqrt(cnx * cnx + cny * cny + cnz * cnz);
+          if (norm < 1e-4) {
+            continue;
+          }
+          const double inv_norm = (cnz >= 0.0 ? 1.0 : -1.0) / norm;
+          cnx *= inv_norm;
+          cny *= inv_norm;
+          cnz *= inv_norm;
+          if (cnz < min_nz) {
+            continue;
+          }
+          const double cd = -(cnx * p0[0] + cny * p0[1] + cnz * p0[2]);
+          if (std::abs(-cd / cnz) > cfg.ground_fit_max_offset_m) {
+            continue;
+          }
+          size_t cnt = 0;
+          for (const auto & pt : ground_cands_) {
+            if (std::abs(cnx * pt[0] + cny * pt[1] + cnz * pt[2] + cd) <=
+              cfg.ground_fit_inlier_threshold)
+            {
+              ++cnt;
+            }
+          }
+          if (cnt > best_cnt) {
+            best_cnt = cnt;
+            best_nx = cnx;
+            best_ny = cny;
+            best_nz = cnz;
+            best_d = cd;
+          }
+        }
+
+        // 用全部内点做 3x3 最小二乘精修 z = a*x + b*y + c
+        if (best_cnt >= static_cast<size_t>(cfg.ground_fit_min_inliers)) {
+          double sxx = 0.0, sxy = 0.0, sx = 0.0;
+          double syy = 0.0, sy = 0.0, sw = 0.0;
+          double sxz = 0.0, syz = 0.0, sz = 0.0;
+          for (const auto & pt : ground_cands_) {
+            if (std::abs(best_nx * pt[0] + best_ny * pt[1] + best_nz * pt[2] + best_d) <=
+              cfg.ground_fit_inlier_threshold)
+            {
+              const double px = pt[0], py = pt[1], pz = pt[2];
+              sxx += px * px; sxy += px * py; sx += px;
+              syy += py * py; sy += py; sw += 1.0;
+              sxz += px * pz; syz += py * pz; sz += pz;
+            }
+          }
+          // 克莱默法则求解 3x3 对称法方程
+          auto det3 = [](double a00, double a01, double a02,
+              double a10, double a11, double a12,
+              double a20, double a21, double a22) -> double {
+              return a00 * (a11 * a22 - a12 * a21) -
+                     a01 * (a10 * a22 - a12 * a20) +
+                     a02 * (a10 * a21 - a11 * a20);
+            };
+          const double D = det3(sxx, sxy, sx, sxy, syy, sy, sx, sy, sw);
+          if (std::abs(D) > 1e-9) {
+            const double a = det3(sxz, sxy, sx, syz, syy, sy, sz, sy, sw) / D;
+            const double b = det3(sxx, sxz, sx, sxy, syz, sy, sx, sz, sw) / D;
+            const double c = det3(sxx, sxy, sxz, sxy, syy, syz, sx, sy, sz) / D;
+            const double inv_n = 1.0 / std::sqrt(a * a + b * b + 1.0);
+            const double rnx = -a * inv_n;
+            const double rny = -b * inv_n;
+            const double rnz = inv_n;
+            const double rd = -c * inv_n;
+            if (rnz >= min_nz && std::abs(-rd / rnz) <= cfg.ground_fit_max_offset_m) {
+              if (!has_ground_plane_) {
+                gp_nx_ = rnx; gp_ny_ = rny; gp_nz_ = rnz; gp_d_ = rd;
+                has_ground_plane_ = true;
+              } else {
+                const double alpha = cfg.ground_fit_smoothing_alpha;
+                const double keep = 1.0 - alpha;
+                double snx = keep * gp_nx_ + alpha * rnx;
+                double sny = keep * gp_ny_ + alpha * rny;
+                double snz = keep * gp_nz_ + alpha * rnz;
+                const double sn = std::sqrt(snx * snx + sny * sny + snz * snz);
+                if (sn > 1e-6) {
+                  gp_nx_ = snx / sn;
+                  gp_ny_ = sny / sn;
+                  gp_nz_ = snz / sn;
+                  gp_d_ = keep * gp_d_ + alpha * rd;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (has_ground_plane_) {
+        gp_nx = gp_nx_;
+        gp_ny = gp_ny_;
+        gp_nz = gp_nz_;
+        gp_d = gp_d_;
+        gp_valid = true;
+      }
+    } else {
+      has_ground_plane_ = false;
+    }
+
     // [4/6] 深度解码、障碍柱统计与空地投票。
     size_t sample = 0;
     for (uint32_t v = v_start; v < v_end; v += stride) {
@@ -818,9 +1128,45 @@ private:
         if (depth_m < cfg.min_depth_raw) {
           continue;
         }
+        // 深度图 4 邻域跳变飞点滤除：要求至少 2 个邻域像素有效且与当前深度接近
+        if (cfg.max_depth_jump_m > 0.0 && u > 0 && u + 1 < msg->width &&
+          v > 0 && v + 1 < msg->height)
+        {
+          const double tol = std::max(cfg.max_depth_jump_m, 0.05 * depth_m);
+          auto checkNbr = [&](uint32_t nu, uint32_t nv) -> bool {
+              const uint8_t * nr = data_ptr + static_cast<size_t>(nv) * row_step;
+              double nd = 0.0;
+              if (is_16u) {
+                uint16_t nraw = 0;
+                std::memcpy(
+                  &nraw, nr + static_cast<size_t>(nu) * sizeof(uint16_t), sizeof(uint16_t));
+                if (nraw == 0) {
+                  return false;
+                }
+                nd = static_cast<double>(nraw) * cfg.depth_unit_scale;
+              } else {
+                float nraw = 0.0f;
+                std::memcpy(&nraw, nr + static_cast<size_t>(nu) * sizeof(float), sizeof(float));
+                if (!(nraw > 0.0f) || std::isinf(nraw)) {
+                  return false;
+                }
+                nd = nraw;
+              }
+              return std::abs(nd - depth_m) <= tol;
+            };
+          const int agree = (checkNbr(u - 1, v) ? 1 : 0) + (checkNbr(u + 1, v) ? 1 : 0) +
+            (checkNbr(u, v - 1) ? 1 : 0) + (checkNbr(u, v + 1) ? 1 : 0);
+          if (agree < 2) {
+            continue;
+          }
+        }
+        const double x = ray.dx * depth_m + tx;
+        const double y = ray.dy * depth_m + ty;
         const double z = ray.dz * depth_m + tz;
+        // 启用受约束地面平面拟合时，使用点到拟合地面的有符号高度 h 替代固定 TF 的 z
+        const double h = gp_valid ? (gp_nx * x + gp_ny * y + gp_nz * z + gp_d) : z;
         // 所有有限深度（含超量程远景）都必须先通过高度边界检查。
-        if (z < cfg.min_ground_height || z > cfg.max_obstacle_height) {
+        if (h < cfg.min_ground_height || h > cfg.max_obstacle_height) {
           continue;
         }
         const double dist = ray.horizontal * depth_m;
@@ -832,14 +1178,12 @@ private:
           continue;
         }
         // 检测范围内的地面点既不标障，也不参与清除投票。
-        if (z < cfg.min_obstacle_height + cfg.ground_slope_tolerance * dist ||
+        if (h < cfg.min_obstacle_height + cfg.ground_slope_tolerance * dist ||
           dist < cfg.min_obstacle_distance ||
           std::abs(ray.lateral * depth_m) > cfg.max_lateral_distance)
         {
           continue;
         }
-        const double x = ray.dx * depth_m + tx;
-        const double y = ray.dy * depth_m + ty;
         const auto ix = static_cast<int32_t>(std::floor(x * inv_voxel));
         const auto iy = static_cast<int32_t>(std::floor(y * inv_voxel));
         auto & col = columns_[ColKey{ix, iy}];
@@ -877,10 +1221,184 @@ private:
       std::max(cfg.scan_range_max, cfg.max_obstacle_distance + 2.0));
     scan_msg.ranges.assign(static_cast<size_t>(num_beams), kNan);
 
+    // [5a/6] 方案 A：若启用激光辅助去重且 /scan 有效，将激光点投影至 target_frame 与 visual_scan_frame，
+    //        标记已被激光覆盖（2D 邻域重合或位于同射线激光命中之后）的视觉柱。
+    bool lidar_active = false;
+    size_t lidar_suppressed_columns = 0;
+    lidar_suppressed_beam_.assign(static_cast<size_t>(num_beams), 0);
+    if (cfg.enable_lidar_filter) {
+      sensor_msgs::msg::LaserScan::ConstSharedPtr lidar_msg;
+      rclcpp::Time lidar_time(0, 0, this->get_clock()->get_clock_type());
+      {
+        std::lock_guard<std::mutex> lock(lidar_mutex_);
+        lidar_msg = latest_lidar_;
+        lidar_time = lidar_recv_time_;
+      }
+
+      if (!lidar_msg) {
+        RCLCPP_INFO_THROTTLE(
+          this->get_logger(), *this->get_clock(), 10000,
+          "enable_lidar_filter=true but no %s received yet; falling back to unfiltered visual output.",
+          cfg.lidar_scan_topic.c_str());
+      } else {
+        const double age_sec = std::abs((this->get_clock()->now() - lidar_time).seconds());
+        if (age_sec > cfg.lidar_max_age_sec) {
+          RCLCPP_WARN_THROTTLE(
+            this->get_logger(), *this->get_clock(), 5000,
+            "LiDAR scan on %s is stale (age=%.2fs > %.2fs); falling back to unfiltered visual output.",
+            cfg.lidar_scan_topic.c_str(), age_sec, cfg.lidar_max_age_sec);
+        } else if (!lidar_msg->header.frame_id.empty()) {
+          try {
+            const auto tf_lidar_to_base = tf_buffer_->lookupTransform(
+              cfg.target_frame, lidar_msg->header.frame_id, tf2::TimePointZero,
+              tf2::durationFromSec(cfg.tf_lookup_timeout_sec));
+            const auto & ltr = tf_lidar_to_base.transform.translation;
+            const auto & lrq = tf_lidar_to_base.transform.rotation;
+            tf2::Matrix3x3 lrot(tf2::Quaternion(lrq.x, lrq.y, lrq.z, lrq.w));
+            const double lr00 = lrot[0][0], lr01 = lrot[0][1];
+            const double lr10 = lrot[1][0], lr11 = lrot[1][1];
+            const double ltx = ltr.x, lty = ltr.y;
+
+            const double max_tol =
+              cfg.lidar_match_radius + cfg.lidar_match_range_scale * cfg.max_obstacle_distance;
+            const double cell_size = std::max(0.10, max_tol);
+            const double inv_cell = 1.0 / cell_size;
+            const double keep_max_r = cfg.max_obstacle_distance + max_tol + 0.5;
+
+            lidar_grid_.clear();
+            lidar_beam_min_.assign(static_cast<size_t>(num_beams), kInf);
+
+            const size_t n_rays = lidar_msg->ranges.size();
+            for (size_t i = 0; i < n_rays; ++i) {
+              const float r = lidar_msg->ranges[i];
+              if (!std::isfinite(r) || r < lidar_msg->range_min || r > lidar_msg->range_max) {
+                continue;
+              }
+              const double a = static_cast<double>(lidar_msg->angle_min) +
+                static_cast<double>(i) * static_cast<double>(lidar_msg->angle_increment);
+              const double plx = static_cast<double>(r) * std::cos(a);
+              const double ply = static_cast<double>(r) * std::sin(a);
+              const double bx = lr00 * plx + lr01 * ply + ltx;
+              const double by = lr10 * plx + lr11 * ply + lty;
+
+              // 投影到 visual_scan_frame 水平坐标系（复用当前帧相机水平位姿 tx, ty, cam_yaw）
+              const double dvx = bx - tx;
+              const double dvy = by - ty;
+              const double xs_v = cos_yaw * dvx + sin_yaw * dvy;
+              const double ys_v = -sin_yaw * dvx + cos_yaw * dvy;
+              if (xs_v <= -max_tol) {
+                continue;
+              }
+              const double r_v = std::hypot(xs_v, ys_v);
+              if (r_v > keep_max_r) {
+                continue;
+              }
+
+              const auto gx = static_cast<int32_t>(std::floor(bx * inv_cell));
+              const auto gy = static_cast<int32_t>(std::floor(by * inv_cell));
+              lidar_grid_[ColKey{gx, gy}].emplace_back(bx, by);
+
+              if (xs_v > 1e-3) {
+                const double bearing_v = std::atan2(ys_v, xs_v);
+                const int bl = static_cast<int>(
+                  std::floor((bearing_v - angle_min) * inv_angle_inc));
+                if (bl >= 0 && bl < num_beams && r_v < lidar_beam_min_[bl]) {
+                  lidar_beam_min_[bl] = static_cast<float>(r_v);
+                }
+              }
+            }
+
+            // 逐个有效视觉柱检查是否已被单线激光覆盖
+            for (auto & entry : columns_) {
+              auto & col = entry.second;
+              if (col.count < cfg.min_points_per_cell) {
+                continue;
+              }
+              bool matched = false;
+              const double tol =
+                cfg.lidar_match_radius + cfg.lidar_match_range_scale * col.nearest;
+              if (tol > 0.0) {
+                const double cx_col = (static_cast<double>(entry.first.ix) + 0.5) * cfg.voxel_size;
+                const double cy_col = (static_cast<double>(entry.first.iy) + 0.5) * cfg.voxel_size;
+                const double tol_sq = tol * tol;
+                const auto gx = static_cast<int32_t>(std::floor(cx_col * inv_cell));
+                const auto gy = static_cast<int32_t>(std::floor(cy_col * inv_cell));
+                for (int32_t dx = -1; dx <= 1 && !matched; ++dx) {
+                  for (int32_t dy = -1; dy <= 1 && !matched; ++dy) {
+                    const auto it = lidar_grid_.find(ColKey{gx + dx, gy + dy});
+                    if (it == lidar_grid_.end()) {
+                      continue;
+                    }
+                    for (const auto & pt : it->second) {
+                      const double ddx = cx_col - pt.first;
+                      const double ddy = cy_col - pt.second;
+                      if (ddx * ddx + ddy * ddy <= tol_sq) {
+                        matched = true;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+              if (!matched && cfg.lidar_suppress_behind) {
+                const double center = col.bearing_sum / col.count;
+                const int cb = static_cast<int>(std::floor((center - angle_min) * inv_angle_inc));
+                if (cb >= 0 && cb < num_beams && std::isfinite(lidar_beam_min_[cb]) &&
+                  col.nearest >= static_cast<double>(lidar_beam_min_[cb]))
+                {
+                  matched = true;
+                }
+              }
+              if (matched) {
+                col.lidar_matched = true;
+                ++lidar_suppressed_columns;
+                const int slo = std::max(0, col.first);
+                const int shi = std::min(num_beams - 1, col.last);
+                for (int b = slo; b <= shi; ++b) {
+                  lidar_suppressed_beam_[b] = 1;
+                }
+              }
+            }
+            lidar_active = true;
+          } catch (const tf2::TransformException & ex) {
+            RCLCPP_WARN_THROTTLE(
+              this->get_logger(), *this->get_clock(), 3000,
+              "TF lookup %s <- %s for LiDAR filter failed: %s",
+              cfg.target_frame.c_str(), lidar_msg->header.frame_id.c_str(), ex.what());
+          }
+        }
+      }
+    }
+
+    auto isKeptColumn = [&](const Column & col) -> bool {
+        return col.count >= cfg.min_points_per_cell && !col.lidar_matched;
+      };
+
+    auto hasEnoughNeighbors = [&](const ColKey & key) -> bool {
+        if (cfg.min_neighbors_per_cell <= 0) {
+          return true;
+        }
+        int valid_nbrs = 0;
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+          for (int32_t dy = -1; dy <= 1; ++dy) {
+            if (dx == 0 && dy == 0) {
+              continue;
+            }
+            const auto it = columns_.find(ColKey{key.ix + dx, key.iy + dy});
+            if (it != columns_.end() && isKeptColumn(it->second)) {
+              if (++valid_nbrs >= cfg.min_neighbors_per_cell) {
+                return true;
+              }
+            }
+          }
+        }
+        return false;
+      };
+
     size_t obstacle_columns = 0;
     for (const auto & entry : columns_) {
       const auto & col = entry.second;
-      if (col.count < cfg.min_points_per_cell) {
+      if (!isKeptColumn(col) || !hasEnoughNeighbors(entry.first)) {
         continue;
       }
       ++obstacle_columns;
@@ -898,23 +1416,26 @@ private:
       }
     }
 
-    // [6/6] 保留有效命中，仅在空地票数足够时将未知射线改为 +inf。
-    if (cfg.clear_free_space) {
-      for (int b = 0; b < num_beams; ++b) {
-        if (std::isnan(scan_msg.ranges[b]) &&
-          clear_votes_[b] >= cfg.min_ground_points_per_beam)
-        {
-          scan_msg.ranges[b] = kInf;
+    // [6/6] 保留有效命中，在空地票数足够或该射线仅见激光重合障碍时输出 +inf，确保视觉层旧低矮障碍能被及时清除。
+    if (!voxel_mode_ && scan_pub_) {
+      if (cfg.clear_free_space) {
+        for (int b = 0; b < num_beams; ++b) {
+          if (std::isnan(scan_msg.ranges[b]) &&
+            (clear_votes_[b] >= cfg.min_ground_points_per_beam || lidar_suppressed_beam_[b]))
+          {
+            scan_msg.ranges[b] = kInf;
+          }
         }
       }
+      scan_pub_->publish(scan_msg);
     }
-    scan_pub_->publish(scan_msg);
 
     if (need_cloud) {
       cloud_xyz_.clear();
       cloud_xyz_.reserve(voxels_.size() * 3);
       for (const auto & [key, acc] : voxels_) {
-        if (columns_.at(ColKey{key.ix, key.iy}).count < cfg.min_points_per_cell) {
+        const ColKey ckey{key.ix, key.iy};
+        if (!isKeptColumn(columns_.at(ckey)) || !hasEnoughNeighbors(ckey)) {
           continue;
         }
         const double inv_n = 1.0 / acc.count;
@@ -922,42 +1443,145 @@ private:
         cloud_xyz_.push_back(static_cast<float>(acc.sum_y * inv_n));
         cloud_xyz_.push_back(static_cast<float>(acc.sum_z * inv_n));
       }
-      publishPointCloud(msg->header.stamp, cfg.target_frame, cloud_xyz_);
+      publishPointCloud(cloud_pub_, msg->header.stamp, cfg.target_frame, cloud_xyz_);
+    }
+
+    // [6b/6] 稀疏 3D 清障射线端点云（位于光学坐标系 optical_frame，供 Nav2 VoxelLayer visual_clear 做三维射线清除）：
+    //        仅在有订阅者时生成，过滤飞点与地下反光鬼影；使用 2D R2 准随机帧间相移消除静态时的 3D Bresenham
+    //        体素漏扫空隙，对向上射线按 max_obstacle_height + 0.15 m 截断防被 ObservationBuffer 高度上限丢弃，
+    //        并对有限命中回退 clear_endpoint_backoff_m 防削减静止障碍物前表面。
+    if (cfg.clear_free_space && clear_cloud_pub_ && clear_cloud_pub_->get_subscription_count() > 0) {
+      const uint32_t c_stride = static_cast<uint32_t>(std::max(1, cfg.clear_pixel_stride));
+      const uint64_t c_phase = clear_phase_++;
+      // 2D R2 低差异序列相移（phi_2 = 1.32471795724）：每帧保持同等稀疏点数，2~4 帧内均匀扫满整个 stride×stride 子网格
+      const double r2_u = std::fmod(static_cast<double>(c_phase) * 0.7548776662466927, 1.0);
+      const double r2_v = std::fmod(static_cast<double>(c_phase) * 0.5698402909980532, 1.0);
+      const uint32_t u_off = (c_stride > 1) ?
+        std::min(c_stride - 1, static_cast<uint32_t>(r2_u * static_cast<double>(c_stride))) : 0u;
+      const uint32_t v_off = (c_stride > 1) ?
+        std::min(c_stride - 1, static_cast<uint32_t>(r2_v * static_cast<double>(c_stride))) : 0u;
+      const double z_clear_cap = cfg.max_obstacle_height + 0.15;
+
+      clear_xyz_.clear();
+      const size_t est_u = (u_end > u_start) ? (1 + (u_end - u_start - 1) / c_stride) : 0;
+      const size_t est_v = (v_end > v_start) ? (1 + (v_end - v_start - 1) / c_stride) : 0;
+      clear_xyz_.reserve(est_u * est_v * 3);
+
+      for (uint32_t v = v_start + v_off; v < v_end; v += c_stride) {
+        const uint8_t * row_ptr = data_ptr + static_cast<size_t>(v) * row_step;
+        const double ny_opt = (static_cast<double>(v) - scy) * inv_fy;
+        for (uint32_t u = u_start + u_off; u < u_end; u += c_stride) {
+          double depth_m = 0.0;
+          bool is_inf_ray = false;
+          if (is_16u) {
+            uint16_t raw = 0;
+            std::memcpy(
+              &raw, row_ptr + static_cast<size_t>(u) * sizeof(uint16_t), sizeof(uint16_t));
+            if (raw == 0) {
+              continue;
+            }
+            depth_m = static_cast<double>(raw) * cfg.depth_unit_scale;
+          } else {
+            float raw = 0.0f;
+            std::memcpy(&raw, row_ptr + static_cast<size_t>(u) * sizeof(float), sizeof(float));
+            if (!(raw > 0.0f)) {
+              continue;
+            }
+            if (std::isinf(raw)) {
+              is_inf_ray = true;
+              depth_m = cfg.max_obstacle_distance;
+            } else {
+              depth_m = raw;
+            }
+          }
+
+          if (!is_inf_ray) {
+            if (depth_m < cfg.min_depth_raw) {
+              continue;
+            }
+            if (cfg.max_depth_jump_m > 0.0 && u > 0 && u + 1 < msg->width &&
+              v > 0 && v + 1 < msg->height)
+            {
+              const double tol = std::max(cfg.max_depth_jump_m, 0.05 * depth_m);
+              auto checkNbr = [&](uint32_t nu, uint32_t nv) -> bool {
+                  const uint8_t * nr = data_ptr + static_cast<size_t>(nv) * row_step;
+                  double nd = 0.0;
+                  if (is_16u) {
+                    uint16_t nraw = 0;
+                    std::memcpy(
+                      &nraw, nr + static_cast<size_t>(nu) * sizeof(uint16_t), sizeof(uint16_t));
+                    if (nraw == 0) {
+                      return false;
+                    }
+                    nd = static_cast<double>(nraw) * cfg.depth_unit_scale;
+                  } else {
+                    float nraw = 0.0f;
+                    std::memcpy(
+                      &nraw, nr + static_cast<size_t>(nu) * sizeof(float), sizeof(float));
+                    if (!(nraw > 0.0f) || std::isinf(nraw)) {
+                      return false;
+                    }
+                    nd = nraw;
+                  }
+                  return std::abs(nd - depth_m) <= tol;
+                };
+              const int agree = (checkNbr(u - 1, v) ? 1 : 0) + (checkNbr(u + 1, v) ? 1 : 0) +
+                (checkNbr(u, v - 1) ? 1 : 0) + (checkNbr(u, v + 1) ? 1 : 0);
+              if (agree < 2) {
+                continue;
+              }
+            }
+          }
+
+          const double nx_opt = (static_cast<double>(u) - scx) * inv_fx;
+          const double dx_b = r00 * nx_opt + r01 * ny_opt + r02;
+          const double dy_b = r10 * nx_opt + r11 * ny_opt + r12;
+          const double dz_b = r20 * nx_opt + r21 * ny_opt + r22;
+          const double bx = dx_b * depth_m + tx;
+          const double by = dy_b * depth_m + ty;
+          const double bz = dz_b * depth_m + tz;
+          const double bh = gp_valid ? (gp_nx * bx + gp_ny * by + gp_nz * bz + gp_d) : bz;
+          if (bh < cfg.min_ground_height) {
+            continue;
+          }
+          // 跳过在最小检测距离前就已飞出障碍高度带的高空射线
+          if (is_inf_ray && tz + dz_b * cfg.min_obstacle_distance > cfg.max_obstacle_height) {
+            continue;
+          }
+
+          const double d_cap = is_inf_ray ?
+            cfg.max_obstacle_distance :
+            std::min(depth_m, cfg.max_depth_raw);
+          double d_clear = is_inf_ray ? d_cap : (d_cap - cfg.clear_endpoint_backoff_m);
+          // 对向上射线按 z_clear_cap（略高于 VoxelLayer 顶层）截断：既完整贯穿所有障碍体素层，
+          // 又避免远处高墙/天花板端点高度超过 visual_clear.max_obstacle_height 被 ObservationBuffer 丢弃，同时缩短 3D raytrace 步数
+          if (dz_b > 1e-4) {
+            const double d_zcap = (z_clear_cap - tz) / dz_b;
+            if (d_zcap > 0.0 && d_zcap < d_clear) {
+              d_clear = d_zcap;
+            }
+          }
+          if (d_clear < cfg.min_obstacle_distance) {
+            continue;
+          }
+          clear_xyz_.push_back(static_cast<float>(nx_opt * d_clear));
+          clear_xyz_.push_back(static_cast<float>(ny_opt * d_clear));
+          clear_xyz_.push_back(static_cast<float>(d_clear));
+        }
+      }
+      publishPointCloud(clear_cloud_pub_, msg->header.stamp, optical_frame, clear_xyz_);
     }
 
     if (cfg.publish_markers && marker_pub_->get_subscription_count() > 0) {
-      publishRoiMarkers(msg->header.stamp, cfg, angle_min, angle_max, obstacle_columns);
+      publishRoiMarkers(
+        msg->header.stamp, cfg, angle_min, angle_max, obstacle_columns,
+        lidar_active, lidar_suppressed_columns, gp_valid, gp_valid ? (-gp_d / gp_nz) : 0.0);
     }
   }
 
-  // 光学坐标系下的真实端点。包括地面和远景，标记与清除均由 Nav2 决定。
-  template<typename T>
-  void projectCloud(
-    const sensor_msgs::msg::Image & image, const std::string & frame, int pixel_stride,
-    double scale, double inv_fx, double inv_fy, double cx, double cy)
-  {
-    const uint32_t step = static_cast<uint32_t>(std::max(1, pixel_stride));
-    cloud_xyz_.clear();
-    for (uint32_t v = 0; v < image.height; v += step) {
-      const auto * row = image.data.data() + static_cast<size_t>(v) * image.step;
-      const double dy = (v - cy) * inv_fy;
-      for (uint32_t u = 0; u < image.width; u += step) {
-        T raw;
-        std::memcpy(&raw, row + static_cast<size_t>(u) * sizeof(T), sizeof(T));
-        const double depth = raw * scale;
-        if (!std::isfinite(depth) || depth <= 0.0) {
-          continue;
-        }
-        cloud_xyz_.push_back(static_cast<float>((u - cx) * inv_fx * depth));
-        cloud_xyz_.push_back(static_cast<float>(dy * depth));
-        cloud_xyz_.push_back(static_cast<float>(depth));
-      }
-    }
-    publishPointCloud(image.header.stamp, frame, cloud_xyz_);
-  }
-
-  // 两种模式共用 XYZ 打包逻辑。
+  // 打包并发布 PointCloud2（通用 XYZ 打包逻辑，供障碍体素点云与稀疏清障点云共用）
   void publishPointCloud(
+    const rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr & pub,
     const builtin_interfaces::msg::Time & stamp,
     const std::string & frame_id,
     const std::vector<float> & xyz)
@@ -986,7 +1610,7 @@ private:
     if (num_points > 0) {
       std::memcpy(cloud.data.data(), xyz.data(), cloud.row_step);
     }
-    cloud_pub_->publish(cloud);
+    pub->publish(cloud);
   }
 
   // 发布 RViz 检测扇区边界线与参数状态文字 Marker（仅在有订阅者时生成）
@@ -995,7 +1619,11 @@ private:
     const Params & cfg,
     double angle_min,
     double angle_max,
-    size_t obstacle_columns)
+    size_t obstacle_columns,
+    bool lidar_active,
+    size_t lidar_suppressed_columns,
+    bool ground_fit_valid,
+    double ground_z0)
   {
     visualization_msgs::msg::MarkerArray arr;
 
@@ -1056,20 +1684,42 @@ private:
     text.color.g = 1.0f;
     text.color.b = 0.2f;
     text.color.a = 0.95f;
-    char buf[192];
-    std::snprintf(
-      buf, sizeof(buf),
-      "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu",
-      cfg.min_obstacle_height, cfg.max_obstacle_height,
-      cfg.min_obstacle_distance, cfg.max_obstacle_distance,
-      obstacle_columns);
+    char buf[256];
+    if (lidar_active && ground_fit_valid) {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu (LidarCut=%zu, Gnd=%+.1fcm)",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns, lidar_suppressed_columns, ground_z0 * 100.0);
+    } else if (lidar_active) {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu (LidarCut=%zu)",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns, lidar_suppressed_columns);
+    } else if (ground_fit_valid) {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu (Gnd=%+.1fcm)",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns, ground_z0 * 100.0);
+    } else {
+      std::snprintf(
+        buf, sizeof(buf),
+        "Visual ROI: H=[%.2f,%.2f]m D=[%.2f,%.2f]m | Columns=%zu",
+        cfg.min_obstacle_height, cfg.max_obstacle_height,
+        cfg.min_obstacle_distance, cfg.max_obstacle_distance,
+        obstacle_columns);
+    }
     text.text = buf;
     arr.markers.push_back(text);
 
     marker_pub_->publish(arr);
   }
 
-  bool voxel_mode_{true};
   Params params_;
   std::mutex param_mutex_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_handle_;
@@ -1090,18 +1740,33 @@ private:
   double last_cam_x_{0.0}, last_cam_y_{0.0}, last_cam_yaw_{0.0};
   uint64_t frame_counter_{0};
 
+  std::mutex lidar_mutex_;
+  sensor_msgs::msg::LaserScan::ConstSharedPtr latest_lidar_;
+  rclcpp::Time lidar_recv_time_{0, 0, RCL_ROS_TIME};
+
   // 复用的单帧处理缓存（减少高频回调下的堆内存分配开销）
   std::vector<int> clear_votes_;
+  std::vector<uint8_t> lidar_suppressed_beam_;
+  std::vector<float> lidar_beam_min_;
+  std::unordered_map<ColKey, std::vector<std::pair<double, double>>, ColKeyHash> lidar_grid_;
+  std::vector<std::array<double, 3>> ground_cands_;
+  bool has_ground_plane_{false};
+  double gp_nx_{0.0}, gp_ny_{0.0}, gp_nz_{1.0}, gp_d_{0.0};
   std::array<double, 22> geometry_{};
   std::vector<Ray> rays_;
   std::unordered_map<VoxelKey, VoxelAccum, VoxelKeyHash> voxels_;
   std::unordered_map<ColKey, Column, ColKeyHash> columns_;
+  bool voxel_mode_{true};
+  uint64_t clear_phase_{0};
   std::vector<float> cloud_xyz_;
+  std::vector<float> clear_xyz_;
 
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr depth_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr lidar_sub_;
   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr scan_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr clear_cloud_pub_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
 };
 
